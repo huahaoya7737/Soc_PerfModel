@@ -1,0 +1,190 @@
+# TTFT / TPOT 计算方法（shape 级 roofline）
+
+## 0. 全文口径
+
+- **耗时 = 算与存取慢者**（roofline 口径：`t_op = max(t_compute, t_memory)`，
+  计算与搬运流水重叠——算子在 roofline 上落在哪段就由哪段决定）。
+  带宽侧含**访问延迟**：小流量达不到峰值带宽。
+- **屏蔽算子差异**：不展开具体算子。每个算子实例都是一块 `[M, N, K]` 的张量运算，
+  区别只在 shape。
+- **prefill / decode 的唯一区别**：token 行数 `M` 决定的 shape 不同。
+- **全文只写 shape，不写数值**。代入具体模型/硬件后才有数。
+
+---
+
+## 1. 符号表
+
+### 1.1 运行侧（来自 runtime）
+
+| 符号 | 含义 |
+|------|------|
+| `B` | 并发请求数 |
+| `S` | 每请求输入序列长度 |
+| `So` | 每请求输出序列长度 |
+| `tp` | 张量并行度 |
+| `word_bytes` | 每参数字节数（由精度决定：bf16→2，fp8→1）|
+
+### 1.2 模型侧（来自 model config）
+
+| 符号 | 含义 |
+|------|------|
+| `L` | 层数 |
+| `n_ops` | 每层算子数（先不区分层内异构，取统一值）|
+| `N` | GEMM 输出维（切分前的全量值，由权重形状决定）|
+| `K` | GEMM 输入维（同上）|
+
+### 1.3 硬件侧（来自 hardware config）
+
+| 符号 | 含义 |
+|------|------|
+| `n_cores` | 每卡核数 |
+| `a_m, a_n` | tensor.size 的阵列两维（一个阵列块的大小）|
+| `peak_tc` | tensor 通道峰值算力（已按核数聚合）|
+| `k_min, wave_min` | 大 GEMM 判定阈值 |
+| `bw_hbf` | HBF 带宽（权重介质）|
+| `bw_lpddr` | LPDDR 带宽（激活介质）|
+| `bw_l1` | L1 聚合带宽 |
+| `lat_hbf` / `lat_lpddr` / `lat_l1` | 各级访问延迟（小流量的物理下限）|
+
+### 1.4 推导出的 shape
+
+| 符号 | prefill | decode |
+|------|---------|--------|
+| `M` | `B · S` | `B` |
+| 每卡 `N` | `N / tp`（列并行切分）| 同左 |
+| `K` | 不变 | 不变 |
+
+> 分析一律在**单卡视角**做：`N` 已除以 `tp`；`M` 不切（batch 各卡同算）。
+
+---
+
+## 2. 一次前向的规模
+
+```
+算子实例数 = L × n_ops          （两阶段结构相同，只是 M 不同）
+
+prefill: 每个实例的 shape = [B·S, N/tp, K]
+decode:  每个实例的 shape = [B,   N/tp, K]
+```
+
+---
+
+## 3. 算：`t_compute`
+
+一块 `[M, N, K]` 的矩阵乘：
+
+```python
+flops = 2 * M * N * K          # M·N·K 次 MAC，每次 乘+加 = 2 FLOPs
+
+# 效率判定（阵列块要跑几轮）
+wave = ceil(M / a_m) * ceil(N / a_n) / n_cores
+eff  = eff_large if (K >= k_min and wave >= wave_min) else eff_small
+
+t_compute = flops / (peak_tc * eff)
+```
+
+---
+
+## 4. 存：`t_memory`
+
+一块 `[M, N, K]` 涉及三块张量：
+
+```python
+weight_bytes = K * N * word_bytes      # 权重矩阵 [K, N]
+act_in_bytes = M * K * word_bytes      # 输入激活 [M, K]
+act_out_bytes = M * N * word_bytes     # 输出激活 [M, N]
+traffic = weight_bytes + act_in_bytes + act_out_bytes
+```
+
+数据通路按角色分流、分级计带宽。**每条道 = 延迟 + 传输**
+（小流量时传输趋近 0，只剩延迟——这就是"小搬运达不到峰值"的物理）：
+
+```python
+# L3 层：两介质并行（按角色分流）
+t_hbf   = lat_hbf   + weight_bytes / bw_hbf                    # 权重 → HBF
+t_lpddr = lat_lpddr + (act_in_bytes + act_out_bytes) / bw_lpddr # 激活 → LPDDR
+
+# L1 层：总流量 ×2（收一份 + 发一份）
+t_l1 = lat_l1 + traffic * 2 / bw_l1
+
+t_memory = max(t_hbf, t_lpddr, t_l1)    # 三条供数道并行，取最慢一条
+```
+
+> 延迟是**每算子一次**的固定开销（kernel 启动/介质访问）：
+> 大流量时 `bytes/bw` 主导（延迟可忽略 → 达到峰值带宽）；
+> 小流量时 `latency` 主导（带宽再高也没用）。
+
+---
+
+## 5. 单算子实例耗时
+
+```python
+t_op = max(t_compute, t_memory)        # roofline：四条道（core + 三条供数）取最慢
+```
+
+展开就是分段函数（roofline 的分段形式）：
+
+```python
+t_op = max(t_compute,                  # 算力段（NPU core 上算）
+           t_hbf,                      # 权重介质段
+           t_lpddr,                    # 激活介质段
+           t_l1)                       # 片上级段（全量 ×2 过 L1）
+```
+
+哪段最慢，算子就落在 roofline 的哪一段（`bound` 列记录命中段）。
+
+---
+
+## 6. TTFT / TPOT
+
+把所有实例的 `t_op` 加起来——两个指标是**同一套公式、不同的 M**：
+
+```python
+TTFT = Σ t_op(M = B·S)     # prefill 全部 L × n_ops 个实例
+TPOT = Σ t_op(M = B)       # decode  全部 L × n_ops 个实例
+```
+
+---
+
+## 7. 当前屏蔽项（后续逐个打开）
+
+| 屏蔽项 | 现状 | 打开后要做的 |
+|--------|------|-------------|
+| **算子差异** | 所有算子按统一 `[M,N,K]` 处理 | 每个 `N/K` 不同、多投影结构（如 3·K·N）、非 GEMM 算子单独计 |
+| **层内异构** | 每层算子数取统一 `n_ops` | 按 `when` 谓词逐层增减 |
+| **MoE 路由** | 权重按持有量读 | 并集随 `M` 变化；专家切分份额 |
+| **KV cache** | 未计 | decode 读历史 KV（字节数 ∝ 位置数）|
+| **精度混合** | 权重按 `word_bytes` 统一计 | 权重按 checkpoint 实际精度分组件计 |
+| **通信** | 已计（allreduce ring 公式）| MoE all-to-all（ep>1 时）|
+| **权重驻留校验** | 未计 | 每卡 `Σ K·N·word_bytes / tp` vs 卡容量 |
+
+---
+
+## 附：公式速查
+
+```python
+# shape
+M = B * S        # prefill
+M = B            # decode
+N_card = N / tp
+
+# 算
+flops    = 2 * M * N_card * K
+wave     = ceil(M / a_m) * ceil(N_card / a_n) / n_cores
+t_compute = flops / (peak_tc * eff)
+
+# 存（每条道 = 延迟 + 传输）
+w_bytes  = K * N_card * word_bytes
+a_bytes  = (M * K + M * N_card) * word_bytes
+t_hbf    = lat_hbf + w_bytes / bw_hbf
+t_lpddr  = lat_lpddr + a_bytes / bw_lpddr
+t_l1     = lat_l1 + (w_bytes + a_bytes) * 2 / bw_l1
+t_memory = max(t_hbf, t_lpddr, t_l1)
+
+# 合（roofline：四段取最慢）
+t_op = max(t_compute, t_hbf, t_lpddr, t_l1)
+
+# 指标
+TTFT = Σ_{L × n_ops} t_op(M = B·S)
+TPOT = Σ_{L × n_ops} t_op(M = B)
+```

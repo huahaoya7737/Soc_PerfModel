@@ -1,0 +1,52 @@
+{
+  "graph/DeepSeek-V4-Flash": {
+    "file": "DeepSeek-V4-Flash.png",
+    "fingerprint": "58453bb019619008",
+    "generator_version": "51"
+  },
+  "graph/GLM-5.3-Flash": {
+    "file": "GLM-5.3-Flash.png",
+    "fingerprint": "abf6327fb9298ee2",
+    "generator_version": "51"
+  },
+  "graph/Qwen3-8B": {
+    "file": "Qwen3-8B.png",
+    "fingerprint": "883d3783c3398521",
+    "generator_version": "51"
+  },
+  "hw/h100_sxm": {
+    "file": "h100_sxm.png",
+    "fingerprint": "0ab06e499bb3c1a8",
+    "generator_version": "51"
+  },
+  "hwflow/DeepSeek-V4-Flash_decode": {
+    "file": "DeepSeek-V4-Flash_decode.png",
+    "fingerprint": "f6bd6fa1a350ee77",
+    "generator_version": "51"
+  },
+  "hwflow/DeepSeek-V4-Flash_prefill": {
+    "file": "DeepSeek-V4-Flash_prefill.png",
+    "fingerprint": "d76abc8a2ef8799c",
+    "generator_version": "51"
+  },
+  "hwflow/GLM-5.3-Flash_decode": {
+    "file": "GLM-5.3-Flash_decode.png",
+    "fingerprint": "b223aca1b5c6718c",
+    "generator_version": "51"
+  },
+  "hwflow/GLM-5.3-Flash_prefill": {
+    "file": "GLM-5.3-Flash_prefill.png",
+    "fingerprint": "0ee46bb440e66312",
+    "generator_version": "51"
+  },
+  "hwflow/Qwen3-8B_decode": {
+    "file": "Qwen3-8B_decode.png",
+    "fingerprint": "385c92dab9df9a3d",
+    "generator_version": "51"
+  },
+  "hwflow/Qwen3-8B_prefill": {
+    "file": "Qwen3-8B_prefill.png",
+    "fingerprint": "302f8fd75e87ac17",
+    "generator_version": "51"
+  }
+}
