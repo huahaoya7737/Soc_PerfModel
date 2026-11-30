@@ -55,6 +55,25 @@ def _is_sparse_layer(ctx: OpCtx) -> bool:
     return _layer_type(ctx) == "deepseek_sparse_attention"
 
 
+def _indexer_type(ctx: OpCtx) -> str:
+    """该层的 indexer 形态：'full'（本层算 top-k）或 'shared'（复用 full 层结果）
+
+    attention.indexer_types 接受标量（全层同值）或数组（逐层，GLM-5.3 主模型
+    的模式：每 4 层一个 full，中间 3 层 shared 复用索引）。
+    MTP 层（layer >= L）按 index_share_for_mtp_iteration 决定（默认 True → shared）。
+    """
+    it = ctx.get("attention", "indexer_types", default="full")
+    if isinstance(it, (list, tuple)):
+        if ctx.layer < len(it):
+            v = it[ctx.layer]
+        else:
+            share = ctx.get("attention", "index_share_for_mtp_iteration", default=True)
+            v = "shared" if share else "full"
+    else:
+        v = it
+    return str(v or "full")
+
+
 @op("kda_qkv_proj", family="glm", when=lambda c: _is_linear_layer(c), needs=("linear_attention.num_heads", "linear_attention.head_dim"),
     doc="KDA 的 Q/K/V 投影：d → 3·(heads·head_dim)")
 def _kda_qkv(ctx: OpCtx):
@@ -215,8 +234,10 @@ def _dsa_kvb(ctx: OpCtx):
                    gemm=(ctx.m, max(out_dim, 1), kl))
 
 
-@op("dsa_indexer", family="glm", when=lambda c: _is_sparse_layer(c), needs=("attention.index_topk",),
-    doc="DSA 稀疏索引：wq_b + wk + weights_proj + K 池化，选 top-k")
+@op("dsa_indexer", family="glm",
+    when=lambda c: _is_sparse_layer(c) and _indexer_type(c) == "full",
+    needs=("attention.index_topk",),
+    doc="DSA 稀疏索引：wq_b + wk + weights_proj + K 池化，选 top-k（shared 层复用 full 层结果，不跑）")
 def _dsa_indexer(ctx: OpCtx):
     d = ctx.get("hidden_size")
     ql = ctx.get("attention", "q_lora_rank")
@@ -484,18 +505,34 @@ def estimate_params(spec) -> dict[str, float]:
         all_e = act_e = 3 * d * perm
     ffn_all = dense_n * (3 * d * perm) + (L - dense_n) * all_e
     ffn_act = dense_n * (3 * d * perm) + (L - dense_n) * act_e
-    hc_mult = p.get("hyper_connections", {}).get("hc_mult", 1)
-    # HC 精确结构（每层 attn/ffn 各一组，见 modeling_glm5_next.py）
-    mix_hc = (2 + hc_mult) * hc_mult
-    hc = 2 * (mix_hc * (hc_mult * d) + mix_hc + 3) * L
+    # HC：无 hyper_connections 字段的模型（GLM-5.3 主模型）为 0
+    if p.get("hyper_connections"):
+        hc_mult = p["hyper_connections"].get("hc_mult", 1)
+        # HC 精确结构（每层 attn/ffn 各一组，见 modeling_glm5_next.py）
+        mix_hc = (2 + hc_mult) * hc_mult
+        hc = 2 * (mix_hc * (hc_mult * d) + mix_hc + 3) * L
+    else:
+        hc = 0.0
+    # indexer 权重：只有 full 层持有（shared 层复用 full 层的索引器权重）
+    it = a.get("indexer_types", "full")
+    if isinstance(it, (list, tuple)):
+        n_full_idx = sum(1 for t in it[:L] if str(t) == "full")
+    else:
+        n_full_idx = sparse_layers        # 标量 = 所有稀疏层都算
+    ih, ihd = a.get("index_n_heads", 0) or 0, a.get("index_head_dim", 0) or 0
+    kpool = a.get("index_kpool", 1) or 1
+    idx_w = n_full_idx * (ql * ih * ihd + d * ihd + d * ih
+                          + kpool * ihd + ihd * d)
     vis = 0.0
     v = p.get("vision")
     if v and v.get("enabled"):
         vd_, vf, vdep = v["hidden_size"], v["intermediate_size"], v["depth"]
         vis = vdep * (4 * vd_ * vd_ + 3 * vd_ * vf) + vd_ * 3 * v["patch_size"] ** 2
     norms = 2 * d * L                     # 每层 attn_norm + ffn_norm
-    total = dsa * sparse_layers + kda * lin_layers + ffn_all + hc + norms + d * V * 2 + vis
-    active = dsa * sparse_layers + kda * lin_layers + ffn_act + hc + norms + d * V * 2 + vis
+    total = (dsa * sparse_layers + kda * lin_layers + ffn_all + hc + norms
+             + d * V * 2 + vis + idx_w)
+    active = (dsa * sparse_layers + kda * lin_layers + ffn_act + hc + norms
+              + d * V * 2 + vis + idx_w)
     # MTP 层（num_nextn_predict_layers）：一整层（DSA 注意力）+ 三个专属投影
     #   eh_proj: 2d → d（拼接后投影）| enorm / hnorm: 两个 RMSNorm（各 d）
     n_mtp = p.get("num_nextn_predict_layers", 0) or 0
