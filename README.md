@@ -318,36 +318,48 @@ weight_storage:
 - 不含 kernel 启动开销、显存带宽竞争、算子融合收益
 - 不含调度、batching、队列等待时间
 
-## 并行策略（tp / dp / ep 可任意组合）
+## 并行策略（tp=attention、ep=MoE、dp=请求）
 
-三个维度切的东西不同（**不互斥**），在 `sharding.py` 策略层按序应用：
+**层内数据流（设计 2026-11-30）**：
 
-| 维度 | 切什么 | op 级效果 | 通信 |
-|------|--------|----------|------|
-| **dp** | 请求（副本独占卡组）| **批量 ÷ dp**（激活/KV/输出 ∝ token；权重不缩，各持各的）| 副本间零通信 |
-| **tp** | 算子（副本内共卡）| 注意力 N/tp、专家 E/tp、flops/tp | allreduce 跨 **tp 组**（非全部设备）|
-| **ep** | 专家（副本内共卡）| 专家分布（与 tp 不相乘）| all-to-all |
+```
+完整激活 [M, d]
+  → attention（tp 列并行：QKV/o 权重 ÷tp，每卡算全部 token）
+  → reduce_scatter（tp 组：归约+散射 → 每卡 [M/tp, d] 分片）
+  → [SP 分片区] norm/hc/router 在分片上跑（激活 ÷tp）
+  → MoE（ep）：all2all dispatch → 每卡 E/ep 个专家算收到的对
+              → all2all combine 送回分片
+  → all_gather（拼回 [M, d] → 下一层 attention）
+dense FFN 层：走 tp（all_gather → 列/行切 → reduce_scatter，无 a2a）
+```
 
-**资源语义（不是硬约束）**：`需求 = dp × max(tp, ep)` 与卡数比较——
+| 维度 | 切什么 | 效果 |
+|------|--------|------|
+| **tp** | attention/稠密投影（列并行 N÷tp）| 每卡 H/tp 头；输出部分和 → rs |
+| **ep** | MoE 专家（E/ep 每卡）| dispatch 收 M·k/ep 对；共享专家在本地分片跑 |
+| **dp** | 请求（批量 ÷dp）| 副本独占卡组 |
 
-- 需求 ≤ 卡数：独占放置，每副本拿到整卡资源
-- **需求 > 卡数：合法**——副本共卡时间复用，全部时间 × 需求/卡数
-  （放得下就用得起，只是慢：带宽/算力守恒，共卡不产生资源，只分抢）
-- 硬约束只剩：容量（权重×dp 驻留放得下）、整除性、tp/ep ≤ 卡数
-  （超过卡数的并行度 = 分片排队，等效于卡数）
+**通信原语**（替代旧 allreduce）：
 
-实测吞吐守恒：dp1×tp4 = 127 tok/s；dp2×tp4 共卡 = 111 tok/s
-（略低——副本重复读共享专家等复制部分，这是真实的复制开销）。
+| 原语 | 位置 | 字节/卡 | 组 |
+|------|------|--------:|---|
+| reduce_scatter | attention 后（dense FFN 后再加一对）| M·d·W·(tp−1)/tp | tp |
+| all_gather | attention 前（dense FFN 前再加一对）| M·d·W·(tp−1)/tp | tp |
+| all2all | MoE dispatch+combine | 2·(M/tp)·k·d·W·(ep−1)/ep | ep |
 
-**dp 语义已验证**：`dp=2×tp=2 (bs=8)` 与独立运行 `tp=2×bs=4` 结果**逐位一致**
-——dp 在 op 级就是批量分配。真实组合形态：dp×tp（稠密服务）、
-dp×ep（DeepSeek 大规模 dp-attention + ep-experts）、三者同时。
+**资源语义**：`dp × max(tp, ep) ≤ 卡数`——超额合法（共卡时间复用减速，
+带宽/算力守恒）；硬约束只剩容量、整除性、tp/ep ≤ 卡数。
+**dp 等价性已验证**：dp2×tp2×ep2 ≡ tp2×ep2×bs4（逐位一致）。
 
-**可切性校验**（跑前强制，依据参考实现的 assert）：
-`H % tp == 0`、`d % tp == 0`、`V % tp == 0`（ParallelEmbedding）、
-`E % tp == 0 且 E % ep == 0`（MoE 均分）；GQA/MQA 的 kvH < tp 按复制不报错。
+**实测（tp=4, ep=4，对比旧 allreduce 流程 ep=1）**：
 
-当前 runtime：`tp=4 dp=1 ep=1`（4 卡单请求延迟最优；bs=8 下重扫确认）。
+| 模型 | 旧 TTFT/TPOT | 新 TTFT/TPOT |
+|------|-------------:|-------------:|
+| DeepSeek-V4 | 1683 / 18.0 | **1060 / 17.9** |
+| GLM-5.3-Flash | 1817 / 23.6 | **1219 / 23.5** |
+| Qwen3-8B（dense，ep 自动无效）| 931 / 11.8 | **780 / 10.8** |
+
+（收益来自 SP 分片 norm/hc/router ÷4 与专家对数均摊。）
 
 ## 模型侧信息怎么获取
 

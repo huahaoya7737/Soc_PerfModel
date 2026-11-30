@@ -21,7 +21,8 @@
 | `B` | 并发请求数 |
 | `S` | 每请求输入序列长度 |
 | `So` | 每请求输出序列长度 |
-| `tp` | 张量并行度 |
+| `tp` | 张量并行度（attention 列并行）|
+| `ep` | 专家并行度（MoE 专家分布；与 tp 共卡）|
 | `word_bytes` | 每参数字节数（由精度决定：bf16→2，fp8→1）|
 
 ### 1.2 模型侧（来自 model config）
@@ -66,6 +67,20 @@
 prefill: 每个实例的 shape = [B·S, N/tp, K]
 decode:  每个实例的 shape = [B,   N/tp, K]
 ```
+
+**层内并行分区**（tp=attention、ep=MoE）：
+
+```
+attention（tp，全量 M）→ reduce_scatter → [M/tp 分片区] norm/hc/router
+→ MoE（ep：all2all dispatch → E/ep 专家 → all2all combine）
+→ all_gather（拼回全量 M）→ 下一层
+```
+
+| 区 | M 口径 | 算子 |
+|----|--------|------|
+| 全量区 | M | QKV/注意力/输出投影、dense FFN |
+| SP 分片区 | **M/tp** | norm、hc、router |
+| ep 区 | **M·k/ep 对** | expert_mlp（N = 2·fe·(k/ep+sh/tp)）|
 
 ---
 
@@ -155,7 +170,7 @@ TPOT = Σ t_op(M = B)       # decode  全部 L × n_ops 个实例
 | **MoE 路由** | 权重按持有量读 | 并集随 `M` 变化；专家切分份额 |
 | **KV cache** | 未计 | decode 读历史 KV（字节数 ∝ 位置数）|
 | **精度混合** | 权重按 `word_bytes` 统一计 | 权重按 checkpoint 实际精度分组件计 |
-| **通信** | 已计（allreduce ring 公式）| MoE all-to-all（ep>1 时）|
+| **通信** | 已计（ag/rs + all2all ring 公式）| 拓扑细节（ring vs 树）|
 | **权重驻留校验** | 未计 | 每卡 `Σ K·N·word_bytes / tp` vs 卡容量 |
 
 ---
