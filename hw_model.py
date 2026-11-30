@@ -453,63 +453,53 @@ def _role_or_fallback(hw: HwInfo, role: str, part: float) -> MemLevel | None:
 
 def memory_path(hw: HwInfo, traffic: float,
                 bytes_weights: float = 0.0) -> list[tuple[str, float, float, float]]:
-    """数据穿过的存储层级，逐级返回 (级名, 带宽, 该级流量, 耗时)
+    """数据通路，逐道返回 (级名, 带宽, 该道流量, 耗时)
 
-    **本阶段口径（2026-11-26）**：
-      - L2 被阶段开关屏蔽 —— 链路 L3 → L1 → 计算
-      - 数据单趟穿过，L1 收+发 = 2×（供数级为 L1 时 1×）
+    **口径（2026-11-30）——L1 不再是流经路径，只是【权重的暂存地】**：
+
+    - 权重（静态、可预取）：放得下 L1 → L1 暂存道（预取，1×）；
+      放不下 → HBF → 寄存器直达（不过 L1）
+    - 激活 / KV / 写回（上游产出 = 前置依赖，无法预取进 L1）
+      → LPDDR → 寄存器直达，一律不流经 L1
+    - （L2 未屏蔽时可作为权重的更大暂存级；本阶段屏蔽）
 
     **L3 放置的设计原则**（hardware.yaml 的 role 字段）：
         模型权重 → HBF（大容量冷存储，流式读）
         激活 + KV → LPDDR（带 cache 的热数据层）
 
-    耗时口径（流水线）：t_mem = max(各介质/各级耗时)。
+    耗时口径（流水线）：t_mem = max(各道耗时)。
+
+    旧口径（2026-11-26，已废弃）：L3 → L1 → 计算，L1 收+发 ×2 —— 见 git 历史。
     """
     l1, l2 = hw.l1, hw.l2
     use_l2 = (not STAGE_IGNORE_L2) and l2 is not None and l2.bandwidth > 0
 
-    # ---- 片上判定：工作集 ≤ L1 聚合容量 → L1；（未屏蔽时）≤ L1+L2 → L2 ----
-    if l1 and l1.bandwidth > 0 and traffic <= l1.capacity:
-        served = "L1"
-    elif use_l2 and traffic <= l1.capacity + l2.capacity:
-        served = "L2"
-    else:
-        served = "L3"
-
+    w_part = min(max(bytes_weights, 0.0), traffic)   # 权重部分（可预取）
+    a_part = traffic - w_part                        # 激活读 + KV + 写回（上游产出）
     out: list[tuple[str, float, float, float]] = []
 
-    def _push_l1():
-        if l1 is None or l1.bandwidth <= 0:
-            return
-        lv = traffic * 2.0 if served == "L3" else traffic   # L3 供数时 L1 收+发
-        # 延迟 + 传输：小流量达不到峰值带宽（启动/流水填充）
-        out.append(("L1", l1.bandwidth, lv, l1.latency + lv / l1.bandwidth))
+    # ---- 权重道：放得下 → 暂存；放不下 → HBF 直达寄存器 ----
+    if w_part > 0:
+        staged = None
+        if l1 is not None and l1.bandwidth > 0 and w_part <= l1.capacity:
+            staged = l1
+        elif use_l2 and w_part <= l2.capacity:
+            staged = l2
+        if staged is not None:
+            out.append((staged.name, staged.bandwidth, w_part,
+                        staged.latency + w_part / staged.bandwidth))
+        else:
+            lvl = _role_or_fallback(hw, "weights", w_part)
+            if lvl is not None and lvl.bandwidth > 0:
+                out.append((lvl.name, lvl.bandwidth, w_part,
+                            lvl.latency + w_part / lvl.bandwidth))
 
-    def _push_l2():
-        if not use_l2:
-            return
-        lv = traffic * 2.0 if served == "L3" else traffic   # 中间层收+发
-        out.append(("L2", l2.bandwidth, lv, l2.latency + lv / l2.bandwidth))
-
-    if served == "L3":
-        # ★ 设计原则分流：权重走 HBF，激活+KV（含写回）走 LPDDR
-        w_part = min(max(bytes_weights, 0.0), traffic)
-        a_part = traffic - w_part
-        for part, role in ((w_part, "weights"), (a_part, "activations")):
-            if part <= 0:
-                continue
-            lvl = _role_or_fallback(hw, role, part)
-            if lvl is None or lvl.bandwidth <= 0:
-                continue
-            out.append((lvl.name, lvl.bandwidth, part,
-                        lvl.latency + part / lvl.bandwidth))
-        _push_l2()
-        _push_l1()
-    elif served == "L2":
-        _push_l2()
-        _push_l1()
-    else:
-        _push_l1()
+    # ---- 激活/写回道：上游产出，LPDDR 直达寄存器（不流经 L1）----
+    if a_part > 0:
+        lvl = _role_or_fallback(hw, "activations", a_part)
+        if lvl is not None and lvl.bandwidth > 0:
+            out.append((lvl.name, lvl.bandwidth, a_part,
+                        lvl.latency + a_part / lvl.bandwidth))
     return out
 
 

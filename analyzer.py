@@ -37,7 +37,7 @@ def eval_op(op, hw: HwInfo, mat_flops: float, vec_flops: float,
     - 计算通道（compute_channel）：GEMM 族走 tensor core（按 K/wave 判大/小），
       norm / softmax / 激活 / 逐元素组合走 vector（CUDA core）
     - 效率取自 hardware.yaml 的 eff 表；算力峰值按当前精度取
-    - 驻留：逐算子按工作集 vs L1/L2/L3 容量静态判断
+    - 驻留：按通路判定——权重放得下 L1 则暂存 L1；否则 HBF/LPDDR 直达
     - 通信行（allreduce / all2all）：bytes 不计带宽，走通信延迟公式
     """
     is_comm = op.name.startswith("allreduce") or op.name == "all2all"

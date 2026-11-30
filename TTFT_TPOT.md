@@ -43,7 +43,7 @@
 | `k_min, wave_min` | 大 GEMM 判定阈值 |
 | `bw_hbf` | HBF 带宽（权重介质）|
 | `bw_lpddr` | LPDDR 带宽（激活介质）|
-| `bw_l1` | L1 聚合带宽 |
+| `l1_capacity` / `bw_l1` | L1 聚合容量 / 带宽（**权重暂存地**，非流经路径）|
 | `lat_hbf` / `lat_lpddr` / `lat_l1` | 各级访问延迟（小流量的物理下限）|
 
 ### 1.4 推导出的 shape
@@ -96,39 +96,39 @@ act_out_bytes = M * N * word_bytes     # 输出激活 [M, N]
 traffic = weight_bytes + act_in_bytes + act_out_bytes
 ```
 
-数据通路按角色分流、分级计带宽。**每条道 = 延迟 + 传输**
-（小流量时传输趋近 0，只剩延迟——这就是"小搬运达不到峰值"的物理）：
+**L1 不是流经路径，只是权重的暂存地**。数据分两类、各自直达寄存器：
 
 ```python
-# L3 层：两介质并行（按角色分流）
-t_hbf   = lat_hbf   + weight_bytes / bw_hbf                    # 权重 → HBF
-t_lpddr = lat_lpddr + (act_in_bytes + act_out_bytes) / bw_lpddr # 激活 → LPDDR
+# 权重道（静态、可预取）：
+if weight_bytes <= l1_capacity:                # 放得下 L1 → 暂存（预取）
+    t_w = lat_l1   + weight_bytes / bw_l1
+else:                                          # 放不下 → HBF 直达寄存器
+    t_w = lat_hbf  + weight_bytes / bw_hbf
 
-# L1 层：总流量 ×2（收一份 + 发一份）
-t_l1 = lat_l1 + traffic * 2 / bw_l1
+# 激活道（上游产出 = 前置依赖，无法预取进 L1）：
+#     激活读 + KV + 写回 → LPDDR 直达寄存器（不流经 L1）
+t_a = lat_lpddr + (act_in_bytes + act_out_bytes) / bw_lpddr
 
-t_memory = max(t_hbf, t_lpddr, t_l1)    # 三条供数道并行，取最慢一条
+t_memory = max(t_w, t_a)                # 两道并行，取慢者
 ```
 
-> 延迟是**每算子一次**的固定开销（kernel 启动/介质访问）：
-> 大流量时 `bytes/bw` 主导（延迟可忽略 → 达到峰值带宽）；
-> 小流量时 `latency` 主导（带宽再高也没用）。
+> **每条道 = 延迟 + 传输**（小流量时传输趋近 0，只剩延迟——
+> "小搬运达不到峰值"的物理）。延迟是每算子一次的固定开销。
 
 ---
 
 ## 5. 单算子实例耗时
 
 ```python
-t_op = max(t_compute, t_memory)        # roofline：四条道（core + 三条供数）取最慢
+t_op = max(t_compute, t_memory)        # roofline：算与存取慢者
 ```
 
-展开就是分段函数（roofline 的分段形式）：
+分段展开：
 
 ```python
 t_op = max(t_compute,                  # 算力段（NPU core 上算）
-           t_hbf,                      # 权重介质段
-           t_lpddr,                    # 激活介质段
-           t_l1)                       # 片上级段（全量 ×2 过 L1）
+           t_w,                        # 权重段（L1 暂存 或 HBF 直达）
+           t_a)                        # 激活段（LPDDR 直达）
 ```
 
 哪段最慢，算子就落在 roofline 的哪一段（`bound` 列记录命中段）。
@@ -173,13 +173,13 @@ flops    = 2 * M * N_card * K
 wave     = ceil(M / a_m) * ceil(N_card / a_n) / n_cores
 t_compute = flops / (peak_tc * eff)
 
-# 存（每条道 = 延迟 + 传输）
+# 存（L1 = 权重暂存地；激活直达）
 w_bytes  = K * N_card * word_bytes
 a_bytes  = (M * K + M * N_card) * word_bytes
-t_hbf    = lat_hbf + w_bytes / bw_hbf
-t_lpddr  = lat_lpddr + a_bytes / bw_lpddr
-t_l1     = lat_l1 + (w_bytes + a_bytes) * 2 / bw_l1
-t_memory = max(t_hbf, t_lpddr, t_l1)
+t_w = lat_l1  + w_bytes / bw_l1    if w_bytes <= l1_capacity else \
+     lat_hbf + w_bytes / bw_hbf    # 权重：暂存 或 HBF 直达
+t_a = lat_lpddr + a_bytes / bw_lpddr   # 激活+KV+写回：LPDDR 直达
+t_memory = max(t_w, t_a)
 
 # 合（roofline：四段取最慢）
 t_op = max(t_compute, t_hbf, t_lpddr, t_l1)

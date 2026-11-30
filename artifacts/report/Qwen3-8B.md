@@ -20,9 +20,9 @@
 
 | 指标 | 值 |
 |------|-----|
-| **TTFT** | **936.5 ms** |
-| **TPOT** | **13.95 ms/token** |
-| E2E（首 token+后续） | 8,062 ms |
+| **TTFT** | **930.8 ms** |
+| **TPOT** | **11.84 ms/token** |
+| E2E（首 token+后续） | 6,979 ms |
 
 ### 计时口径
 
@@ -68,30 +68,30 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 
 | op | time(ms) | 占比 | 通道 | 供数级 | 读 | 写 | bound |
 |----|---------:|-----:|------|--------|----:|----:|-------|
-| mlp_act | 173.946 | 18.6% | **vector** | LPDDR | 8.7e+10 | 0 | memory |
-| allreduce | 121.759 | 13.0% | — | LPDDR↔链路 | 1.93e+10 | 0 | comm |
-| mlp_gate_up | 80.045 | 8.5% | tensor | HBF+LPDDR | 1.15e+10 | 7.25e+09 | compute |
-| mlp_down | 79.121 | 8.4% | tensor | HBF+LPDDR | 2.99e+10 | 9.66e+09 | memory |
+| mlp_act | 173.946 | 18.7% | **vector** | LPDDR | 8.7e+10 | 0 | memory |
+| allreduce | 121.759 | 13.1% | — | LPDDR↔链路 | 1.93e+10 | 0 | comm |
+| mlp_gate_up | 80.045 | 8.6% | tensor | HBF+LPDDR | 1.15e+10 | 7.25e+09 | compute |
+| mlp_down | 77.309 | 8.3% | tensor | LPDDR | 2.99e+10 | 9.66e+09 | memory |
 | residual_add | 57.982 | 6.2% | **vector** | LPDDR | 2.9e+10 | 0 | memory |
 | rope | 48.318 | 5.2% | tensor | LPDDR | 2.42e+10 | 0 | memory |
-| mlp_up | 40.023 | 4.3% | tensor | HBF+LPDDR | 1.06e+10 | 7.25e+09 | compute |
-| attn_norm | 38.655 | 4.1% | **vector** | LPDDR | 1.93e+10 | 0 | memory |
-| ffn_norm | 38.655 | 4.1% | **vector** | LPDDR | 1.93e+10 | 0 | memory |
-| rmsnorm | 38.655 | 4.1% | **vector** | LPDDR | 1.93e+10 | 0 | memory |
-| qkv_proj | 27.481 | 2.9% | tensor | HBF+LPDDR | 1.01e+10 | 3.62e+09 | memory |
-| q_proj | 24.763 | 2.6% | tensor | HBF+LPDDR | 9.97e+09 | 2.42e+09 | memory |
-| k_proj | 24.763 | 2.6% | tensor | HBF+LPDDR | 9.97e+09 | 2.42e+09 | memory |
-| v_proj | 24.763 | 2.6% | tensor | HBF+LPDDR | 9.97e+09 | 2.42e+09 | memory |
-| o_proj | 24.763 | 2.6% | tensor | HBF+LPDDR | 9.97e+09 | 2.42e+09 | memory |
-| attn_qk | 18.192 | 1.9% | tensor | LPDDR | 2.42e+09 | 0 | compute |
-| attn_v | 18.192 | 1.9% | tensor | LPDDR | 0 | 2.42e+09 | compute |
-| all_gather | 14.496 | 1.5% | tensor | LPDDR | 7.25e+09 | 0 | memory |
-| reduce_scatter | 14.496 | 1.5% | tensor | LPDDR | 7.25e+09 | 0 | memory |
+| mlp_up | 40.023 | 4.3% | tensor | LPDDR | 1.06e+10 | 7.25e+09 | compute |
+| attn_norm | 38.655 | 4.2% | **vector** | LPDDR | 1.93e+10 | 0 | memory |
+| ffn_norm | 38.655 | 4.2% | **vector** | LPDDR | 1.93e+10 | 0 | memory |
+| rmsnorm | 38.655 | 4.2% | **vector** | LPDDR | 1.93e+10 | 0 | memory |
+| qkv_proj | 26.575 | 2.9% | tensor | LPDDR | 1.01e+10 | 3.62e+09 | memory |
+| q_proj | 24.159 | 2.6% | tensor | LPDDR | 9.97e+09 | 2.42e+09 | memory |
+| k_proj | 24.159 | 2.6% | tensor | LPDDR | 9.97e+09 | 2.42e+09 | memory |
+| v_proj | 24.159 | 2.6% | tensor | LPDDR | 9.97e+09 | 2.42e+09 | memory |
+| o_proj | 24.159 | 2.6% | tensor | LPDDR | 9.97e+09 | 2.42e+09 | memory |
+| attn_qk | 18.192 | 2.0% | tensor | LPDDR | 2.42e+09 | 0 | compute |
+| attn_v | 18.192 | 2.0% | tensor | LPDDR | 0 | 2.42e+09 | compute |
+| all_gather | 14.496 | 1.6% | tensor | LPDDR | 7.25e+09 | 0 | memory |
+| reduce_scatter | 14.496 | 1.6% | tensor | LPDDR | 7.25e+09 | 0 | memory |
 | lm_head | 13.746 | 1.5% | tensor | HBF+LPDDR | 5.8e+08 | 2.49e+09 | compute |
-| attn_softmax | 11.539 | 1.2% | **vector** | L1 | 0 | 0 | compute |
-| embedding | 1.074 | 0.1% | tensor | HBF+LPDDR | 2.68e+08 | 2.68e+08 | memory |
+| attn_softmax | 11.539 | 1.2% | **vector** | — | 0 | 0 | compute |
 | final_norm | 1.074 | 0.1% | **vector** | LPDDR | 5.37e+08 | 0 | memory |
-| kv_write | 0.000 | 0.0% | tensor | L1 | 3.28e+04 | 0 | memory |
+| embedding | 0.537 | 0.1% | tensor | HBF+LPDDR | 2.68e+08 | 2.68e+08 | memory |
+| kv_write | 0.000 | 0.0% | tensor | LPDDR | 3.28e+04 | 0 | memory |
 
 瓶颈分布: compute 主导 6 类 / memory 主导 18 类算子
 
@@ -100,30 +100,30 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 
 | op | time(ms) | 占比 | 通道 | 供数级 | 读 | 写 | bound |
 |----|---------:|-----:|------|--------|----:|----:|-------|
-| attn_qk | 5.135 | 36.8% | tensor | LPDDR | 2.57e+09 | 0 | memory |
-| mlp_gate_up | 3.632 | 26.0% | tensor | HBF+LPDDR | 1.81e+09 | 1.77e+06 | memory |
-| allreduce | 0.993 | 7.1% | — | LPDDR↔链路 | 4.72e+06 | 0 | comm |
-| mlp_down | 0.915 | 6.6% | tensor | L1 | 9.13e+08 | 2.36e+06 | memory |
-| mlp_up | 0.910 | 6.5% | tensor | L1 | 9.08e+08 | 1.77e+06 | memory |
-| lm_head | 0.624 | 4.5% | tensor | HBF+LPDDR | 3.11e+08 | 6.08e+05 | memory |
-| qkv_proj | 0.456 | 3.3% | tensor | L1 | 4.55e+08 | 8.85e+05 | memory |
-| q_proj | 0.305 | 2.2% | tensor | L1 | 3.04e+08 | 5.9e+05 | memory |
-| k_proj | 0.305 | 2.2% | tensor | L1 | 3.04e+08 | 5.9e+05 | memory |
-| v_proj | 0.305 | 2.2% | tensor | L1 | 3.04e+08 | 5.9e+05 | memory |
-| o_proj | 0.305 | 2.2% | tensor | L1 | 3.04e+08 | 5.9e+05 | memory |
-| mlp_act | 0.021 | 0.2% | **vector** | L1 | 2.12e+07 | 0 | memory |
-| residual_add | 0.007 | 0.1% | **vector** | L1 | 7.08e+06 | 0 | memory |
-| rope | 0.006 | 0.0% | tensor | L1 | 5.9e+06 | 0 | memory |
-| attn_v | 0.005 | 0.0% | tensor | L1 | 0 | 5.9e+05 | compute |
-| attn_norm | 0.005 | 0.0% | **vector** | L1 | 4.72e+06 | 0 | memory |
-| ffn_norm | 0.005 | 0.0% | **vector** | L1 | 4.72e+06 | 0 | memory |
-| rmsnorm | 0.005 | 0.0% | **vector** | L1 | 4.72e+06 | 0 | memory |
-| attn_softmax | 0.003 | 0.0% | **vector** | L1 | 0 | 0 | compute |
-| all_gather | 0.002 | 0.0% | tensor | L1 | 1.77e+06 | 0 | memory |
-| reduce_scatter | 0.002 | 0.0% | tensor | L1 | 1.77e+06 | 0 | memory |
-| embedding | 0.000 | 0.0% | tensor | L1 | 6.55e+04 | 6.55e+04 | memory |
-| final_norm | 0.000 | 0.0% | **vector** | L1 | 1.31e+05 | 0 | memory |
-| kv_write | 0.000 | 0.0% | tensor | L1 | 3.28e+04 | 0 | memory |
+| attn_qk | 5.135 | 43.4% | tensor | LPDDR | 2.57e+09 | 0 | memory |
+| mlp_gate_up | 1.812 | 15.3% | tensor | HBF+LPDDR | 1.81e+09 | 1.77e+06 | memory |
+| allreduce | 0.993 | 8.4% | — | LPDDR↔链路 | 4.72e+06 | 0 | comm |
+| mlp_up | 0.906 | 7.7% | tensor | LPDDR | 9.08e+08 | 1.77e+06 | memory |
+| mlp_down | 0.906 | 7.7% | tensor | LPDDR | 9.13e+08 | 2.36e+06 | memory |
+| qkv_proj | 0.453 | 3.8% | tensor | LPDDR | 4.55e+08 | 8.85e+05 | memory |
+| lm_head | 0.311 | 2.6% | tensor | HBF+LPDDR | 3.11e+08 | 6.08e+05 | memory |
+| q_proj | 0.302 | 2.6% | tensor | LPDDR | 3.04e+08 | 5.9e+05 | memory |
+| k_proj | 0.302 | 2.6% | tensor | LPDDR | 3.04e+08 | 5.9e+05 | memory |
+| v_proj | 0.302 | 2.6% | tensor | LPDDR | 3.04e+08 | 5.9e+05 | memory |
+| o_proj | 0.302 | 2.6% | tensor | LPDDR | 3.04e+08 | 5.9e+05 | memory |
+| mlp_act | 0.042 | 0.4% | **vector** | LPDDR | 2.12e+07 | 0 | memory |
+| residual_add | 0.014 | 0.1% | **vector** | LPDDR | 7.08e+06 | 0 | memory |
+| rope | 0.012 | 0.1% | tensor | LPDDR | 5.9e+06 | 0 | memory |
+| attn_norm | 0.009 | 0.1% | **vector** | LPDDR | 4.72e+06 | 0 | memory |
+| ffn_norm | 0.009 | 0.1% | **vector** | LPDDR | 4.72e+06 | 0 | memory |
+| rmsnorm | 0.009 | 0.1% | **vector** | LPDDR | 4.72e+06 | 0 | memory |
+| attn_v | 0.005 | 0.0% | tensor | LPDDR | 0 | 5.9e+05 | compute |
+| all_gather | 0.004 | 0.0% | tensor | LPDDR | 1.77e+06 | 0 | memory |
+| reduce_scatter | 0.004 | 0.0% | tensor | LPDDR | 1.77e+06 | 0 | memory |
+| attn_softmax | 0.003 | 0.0% | **vector** | — | 0 | 0 | compute |
+| final_norm | 0.000 | 0.0% | **vector** | LPDDR | 1.31e+05 | 0 | memory |
+| embedding | 0.000 | 0.0% | tensor | LPDDR | 6.55e+04 | 6.55e+04 | memory |
+| kv_write | 0.000 | 0.0% | tensor | LPDDR | 3.28e+04 | 0 | memory |
 
 瓶颈分布: compute 主导 2 类 / memory 主导 22 类算子
 
@@ -133,10 +133,10 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 
 | 路径 | 计算单元 | 占比 | 瓶颈构成 | 读 | 写 | 算子 |
 |------|---------|-----:|---------|----:|----:|------|
-| DRAM → L1 → 计算 | tensor | 48.5% | 访存受限 63% / 算力受限 37% | 1.44e+11 | 4.26e+10 | all_gather, attn_qk, attn_v, embedding, k_proj 等 15 个 |
-| DRAM → L1 → 计算 | vector | 37.3% | 访存受限 100% | 1.74e+11 | 0 | attn_norm, ffn_norm, final_norm, mlp_act, residual_add 等 6 个 |
+| DRAM → 计算 | vector | 37.5% | 访存受限 100% | 1.74e+11 | 0 | attn_norm, ffn_norm, final_norm, mlp_act, residual_add 等 6 个 |
+| L1 → DRAM → 计算 | tensor | 25.8% | 访存受限 83% / 算力受限 17% | 9.04e+10 | 3.02e+10 | k_proj, mlp_down, mlp_up, o_proj, q_proj 等 7 个 |
+| DRAM → 计算 | tensor | 22.3% | 算力受限 63% / 访存受限 37% | 5.34e+10 | 1.24e+10 | all_gather, attn_qk, attn_v, embedding, kv_write 等 9 个 |
 | L1 → 计算 | vector | 1.2% | 算力受限 100% | 0 | 0 | attn_softmax |
-| L1 → 计算 | tensor | 0.0% | 访存受限 100% | 3.28e+04 | 0 | kv_write |
 
 ## 启用算子报告（核对用）
 

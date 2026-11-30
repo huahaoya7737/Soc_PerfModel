@@ -244,20 +244,20 @@ Markdown 报告：硬件派生信息、参数量与显存需求、TTFT/TPOT、�
 ```
 ① 算子流量 = 读入（权重 + 激活） + 写回
 
-② 四条并行流水线（一条算 + 三条供数）：
-     core 道：t_comp = FLOPs / (峰值 × eff)
-     HBF 道：  t_hbf = lat_hbf + 权重字节 / bw_hbf
-     LPDDR 道：t_lp  = lat_lpddr + 激活字节 / bw_lpddr
-     L1 道：   t_l1  = lat_l1 + 总流量×2 / bw_l1     # 收+发各一份
+② 数据分两类、各自直达寄存器（L1 只是权重暂存地，不流经）：
+     权重（静态可预取）：放得下 L1 → 暂存（lat_l1 + w/bw_l1）
+                        放不下 → HBF 直达（lat_hbf + w/bw_hbf）
+     激活/KV/写回（上游产出 = 前置依赖，无法预取）→ LPDDR 直达寄存器
 
-③ t_op = max(t_comp, t_hbf, t_lpddr, t_l1)   # roofline 分段选择
+③ t_op = max(t_comp, t_w, t_a)   # roofline 分段选择
      = 性能域的 min(峰值×eff, 带宽×AI)——同一式两种写法
 
 TTFT = Σ t_op (prefill)      TPOT = Σ t_op (decode, KV 位置取 S + So/2 + 1)
 ```
 
-- **每条道 = 延迟 + 传输**：小流量达不到峰值带宽（latency 兜底，
-  与计算侧"小 GEMM eff 0.25"对称）
+- **每条道 = 延迟 + 传输**：小流量达不到峰值带宽（latency 兜底）
+- **L1 不流经**：旧口径（L3→L1→计算、收+发 ×2）已废弃——
+  decode 权重直达 HBF 后 TPOT 32.5 → 17.97 ms（×2 过路费消失）
 - `max` = roofline 上界（计算与搬运完美重叠）；切 `STAGE_TIMING_SERIAL = True`
   则为串行下界（t_comp + t_mem，prefill +28%）——真值在两者之间
 - 脊点（本机 L1 口径）≈ 算力/带宽 = 742 FLOP/byte：AI 过脊点算力受限，
