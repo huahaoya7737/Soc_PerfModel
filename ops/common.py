@@ -339,36 +339,66 @@ def _hc_post_ffn(ctx: OpCtx):
 # ===========================================================================
 # 通信族（多卡）
 # ===========================================================================
-@op("allreduce", family="common", doc="TP 层间 allreduce（每层 2 次）",
-    when=lambda c: c.tp > 1)
+def _is_dense_mlp(ctx: OpCtx) -> bool:
+    """该层的 FFN 是否 dense（决定 ag/rs 的次数：dense 块也要一对）"""
+    mt = ctx.get("mlp_layer_types") or []
+    if ctx.layer < len(mt):
+        return str(mt[ctx.layer]) == "dense"
+    return not bool(ctx.get("moe"))     # 无逐层数组：无 moe 段 = dense 模型
+
+
+@op("allreduce", family="common",
+    doc="（已弃用）旧 TP 流程的层间 allreduce——已被 rs+ag+a2a 流程替代",
+    when=lambda c: False)
 def _allreduce(ctx: OpCtx):
     d = ctx.get("hidden_size")
     return OpShape("allreduce", ctx.phase, 0.0, 2 * ctx.m * d * ctx.W,
-                   layer=ctx.layer, note="通信行：延迟由 hw 侧算")
+                   layer=ctx.layer, note="已由 reduce_scatter + all_gather 替代")
 
 
-@op("all2all", family="common", doc="EP 专家路由 all-to-all",
-    when=lambda c: (c.get("ep", default=1) or 1) > 1)
+@op("all2all", family="common",
+    doc="EP 专家路由 all-to-all（dispatch + combine 两趟）",
+    when=lambda c: (c.get("ep", default=1) or 1) > 1 and not _is_dense_mlp(c),
+    needs=("moe.num_experts_per_tok",))
 def _all2all(ctx: OpCtx):
+    """MoE 层的专家分发/汇合（ep 组内）
+
+    dispatch：本卡分片的 (m/tp)·k 个 token-expert 对发往专家所在卡
+    combine：专家结果送回 token 所在卡（同流量）
+    (ep-1)/ep = 远端比例（均匀路由下 1/ep 的对恰好落在本卡）
+    """
     d = ctx.get("hidden_size")
-    return OpShape("all2all", ctx.phase, 0.0, 2 * ctx.m * d * ctx.W,
-                   layer=ctx.layer, note="EP 收发")
+    k = ctx.get("moe", "num_experts_per_tok")
+    ep = ctx.get("ep", default=1) or 1
+    b = 2 * (ctx.m / ctx.tp) * k * d * ctx.W * (ep - 1) / ep
+    return OpShape("all2all", ctx.phase, 0.0, b,
+                   layer=ctx.layer, note=f"EP×{ep} dispatch+combine")
 
 
-@op("all_gather", family="common", doc="集合通信 all-gather",
+@op("all_gather", family="common", doc="SP: 分片→全量（attention 前全拼回）",
     when=lambda c: c.tp > 1)
 def _all_gather(ctx: OpCtx):
     d = ctx.get("hidden_size")
-    return OpShape("all_gather", ctx.phase, 0.0, ctx.m * d * ctx.W * (ctx.tp - 1) / ctx.tp,
-                   layer=ctx.layer)
+    b = ctx.m * d * ctx.W * (ctx.tp - 1) / ctx.tp
+    rows = [OpShape("all_gather", ctx.phase, 0.0, b,
+                    layer=ctx.layer, note="attention 前（QKV 列并行需全量）")]
+    if _is_dense_mlp(ctx):
+        rows.append(OpShape("all_gather", ctx.phase, 0.0, b,
+                            layer=ctx.layer, note="dense FFN 前（列并行需全量）"))
+    return rows
 
 
-@op("reduce_scatter", family="common", doc="集合通信 reduce-scatter",
+@op("reduce_scatter", family="common", doc="SP: 归约+分片（attention 后）",
     when=lambda c: c.tp > 1)
 def _reduce_scatter(ctx: OpCtx):
     d = ctx.get("hidden_size")
-    return OpShape("reduce_scatter", ctx.phase, 0.0, ctx.m * d * ctx.W * (ctx.tp - 1) / ctx.tp,
-                   layer=ctx.layer)
+    b = ctx.m * d * ctx.W * (ctx.tp - 1) / ctx.tp
+    rows = [OpShape("reduce_scatter", ctx.phase, 0.0, b,
+                    layer=ctx.layer, note="attention 后（部分和归约+散射成分片）")]
+    if _is_dense_mlp(ctx):
+        rows.append(OpShape("reduce_scatter", ctx.phase, 0.0, b,
+                            layer=ctx.layer, note="dense FFN 后"))
+    return rows
 
 
 # ---------------------------------------------------------------------------

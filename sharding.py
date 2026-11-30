@@ -67,6 +67,11 @@ EXPERTS = frozenset({
 # 通信原语：公式自带 tp 语义，不在此切
 _COMM = ("allreduce", "all2all", "all_gather", "reduce_scatter")
 
+# 分片区（SP 序列并行）：reduce_scatter 之后、all_gather 之前的算子
+# —— 在 [M/tp, d] 分片上跑（norm/hc/router），激活与计算 ÷ tp
+_SHARD = ("attn_norm", "ffn_norm", "hc_pre_attn", "hc_post_attn",
+          "hc_pre_ffn", "hc_post_ffn", "router", "glm_router")
+
 
 def shard_op(op, run, params: dict):
     """把一个全量算子实例切成单卡视角
@@ -102,22 +107,31 @@ def shard_op(op, run, params: dict):
         tag.append(f"dp÷{dp}")
 
     if name in EXPERTS:
-        # 专家：并集随批量变化 → dp 感知的专用比例（不重复除）
+        # 专家：ep 切分（注意力 tp 不管专家）
         moe = params.get("moe") or {}
         k = moe.get("num_experts_per_tok", 2)
         sh = moe.get("n_shared_experts", 0) or 0
         E = moe.get("num_experts", 0)
+        ep = max(getattr(run, "ep", 1), 1)
         m_full = gemm[0] if gemm else 1
-        m_eff = m_full / dp
-        n_full = min(E, max(m_full * k, k))          # 编译基准（全量批量）
-        n_eff = min(E, max(m_eff * k, k))            # 每副本并集
-        fl *= (k / tp + sh) / (k + sh) / dp          # 每副本 × 每卡专家数
-        w *= (n_eff / tp + sh) / (n_full + sh)
-        act /= dp
-        wr /= dp
+        m_eff = m_full / dp                      # 每副本批量
+        m_shard = m_eff / tp                     # 本卡 token 分片
+        # 收到的 token-expert 对：ep>1 走 dispatch（全系统 M·k 对均摊到 ep 卡）；
+        # ep=1 专家全本地（只算自己分片的对）
+        pairs = m_eff * k / ep if ep > 1 else m_shard * k
+        m_pairs = pairs + m_shard * sh           # + 共享专家（本地分片上跑）
+        n_full = min(E, max(m_full * k, k))      # 编译基准（全量批量并集）
+        n_eff = min(E, max(m_eff * k, k))        # 本副本并集（dp 分批后实际服务的请求）
+        n_card = n_eff / ep + sh                 # 本卡持有（ep=1 → 全部专家）
+        # 缩放（编译公式的全量值 → 本卡值）
+        fl *= m_pairs / (m_full * (k + sh))
+        w *= n_card / (n_full + sh)
+        act *= m_pairs / m_full                  # 激活按对（dispatch 携带 k 份副本）
+        wr *= m_pairs / m_full
         if gemm:
-            gemm = (m_eff, max(gemm[1] * (k / tp + sh) / (k + sh), 1), gemm[2])
-        tag.append(f"tp÷{tp}" if tp > 1 else "")
+            k_eff = (k / ep if ep > 1 else k / tp) + sh / tp
+            gemm = (m_pairs, max(gemm[1] * k_eff / (k + sh), 1), gemm[2])
+        tag.append(f"ep÷{ep}" if ep > 1 else "exp本地")
     elif name in COL:
         fl /= tp
         w /= tp
@@ -145,8 +159,16 @@ def shard_op(op, run, params: dict):
         if dp > 1:
             fl /= dp; act /= dp; wr /= dp
         tag.append(f"tp÷{tp}" if tp > 1 else "")
+    elif name in _SHARD:
+        # 分片区（SP）：在 [M/tp] 分片上跑 —— 激活/计算/写回 ÷ tp（再 ÷ dp）
+        fl /= tp; act /= tp; wr /= tp
+        if dp > 1:
+            fl /= dp; act /= dp; wr /= dp
+            if gemm:
+                gemm = (gemm[0] / (dp * tp), gemm[1], gemm[2])
+        tag.append(f"SP÷{tp}")
     else:
-        # 复制：tp 不切；dp 只缩批量相关的量（保留！）
+        # 复制（全量区，如 wkv/compressor/kv_norm）：tp 不切；dp 只缩批量
         if dp > 1:
             fl /= dp; act /= dp; wr /= dp
             if gemm:

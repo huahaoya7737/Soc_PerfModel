@@ -116,11 +116,7 @@ def validate_splittability(spec: ModelSpec, run: RunCfg) -> None:
             errs.append(f"tp={tp} 切不开词表：V={V}，"
                         f"ParallelEmbedding 要求 V % tp == 0")
         moe = p.get("moe")
-        if moe and moe.get("num_experts"):
-            E = moe["num_experts"]
-            if E % tp:
-                errs.append(f"tp={tp} 均分不了专家：E={E}，"
-                            f"参考实现要求 n_routed_experts % tp == 0")
+        # 专家按 ep 切（不按 tp）——E%tp 不再要求；E%ep 在下方 ep 段校验
         kvH = p.get("num_key_value_heads")
         if kvH and kvH < tp:
             # GQA/MQA：KV 头数少于 tp 时按复制，不报错（与参考实现一致）
@@ -129,7 +125,7 @@ def validate_splittability(spec: ModelSpec, run: RunCfg) -> None:
     if ep > 1:
         moe = p.get("moe")
         if not moe:
-            errs.append(f"ep={ep} 但模型不是 MoE（{spec.name} 无 moe 段）")
+            pass    # dense 模型无专家维，ep 自动无效（all2all/EXPERTS 规则都不会触发）
         else:
             E = moe.get("num_experts", 0)
             if E and E % ep:

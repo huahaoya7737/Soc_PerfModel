@@ -1,52 +1,67 @@
 {
   "graph/DeepSeek-V4-Flash": {
     "file": "DeepSeek-V4-Flash.png",
-    "fingerprint": "7e335bb8ad811207",
-    "generator_version": "52"
+    "fingerprint": "386c34376529d228",
+    "generator_version": "53"
+  },
+  "graph/GLM-5.3": {
+    "file": "GLM-5.3.png",
+    "fingerprint": "c6fdb3329b49ed5b",
+    "generator_version": "53"
   },
   "graph/GLM-5.3-Flash": {
     "file": "GLM-5.3-Flash.png",
-    "fingerprint": "d83810030c3c783b",
-    "generator_version": "52"
+    "fingerprint": "151096b36bc83b52",
+    "generator_version": "53"
   },
   "graph/Qwen3-8B": {
     "file": "Qwen3-8B.png",
-    "fingerprint": "a7d422e924a75c14",
-    "generator_version": "52"
+    "fingerprint": "c347de9a0e65cf6b",
+    "generator_version": "53"
   },
   "hw/h100_sxm": {
     "file": "h100_sxm.png",
-    "fingerprint": "a8d443e6f3d3041d",
-    "generator_version": "52"
+    "fingerprint": "4c9339f2284b38ac",
+    "generator_version": "53"
   },
   "hwflow/DeepSeek-V4-Flash_decode": {
     "file": "DeepSeek-V4-Flash_decode.png",
-    "fingerprint": "07e4e9e9eafdc02c",
-    "generator_version": "52"
+    "fingerprint": "06d9d6b281500b85",
+    "generator_version": "53"
   },
   "hwflow/DeepSeek-V4-Flash_prefill": {
     "file": "DeepSeek-V4-Flash_prefill.png",
-    "fingerprint": "d174abe7c62c7b56",
-    "generator_version": "52"
+    "fingerprint": "5a05b7397ac7d673",
+    "generator_version": "53"
   },
   "hwflow/GLM-5.3-Flash_decode": {
     "file": "GLM-5.3-Flash_decode.png",
-    "fingerprint": "ac8040ac91978bab",
-    "generator_version": "52"
+    "fingerprint": "b8a923bb8395a9a9",
+    "generator_version": "53"
   },
   "hwflow/GLM-5.3-Flash_prefill": {
     "file": "GLM-5.3-Flash_prefill.png",
-    "fingerprint": "0f66dec5bddddc82",
-    "generator_version": "52"
+    "fingerprint": "20e7e7b8ce3cda3b",
+    "generator_version": "53"
+  },
+  "hwflow/GLM-5.3_decode": {
+    "file": "GLM-5.3_decode.png",
+    "fingerprint": "6eaf9bb80a81c23f",
+    "generator_version": "53"
+  },
+  "hwflow/GLM-5.3_prefill": {
+    "file": "GLM-5.3_prefill.png",
+    "fingerprint": "0c935f7daf01dfbb",
+    "generator_version": "53"
   },
   "hwflow/Qwen3-8B_decode": {
     "file": "Qwen3-8B_decode.png",
-    "fingerprint": "f2a3dc44b87483c1",
-    "generator_version": "52"
+    "fingerprint": "da2efaefb24066fa",
+    "generator_version": "53"
   },
   "hwflow/Qwen3-8B_prefill": {
     "file": "Qwen3-8B_prefill.png",
-    "fingerprint": "520b3f9ab3c0ac88",
-    "generator_version": "52"
+    "fingerprint": "7793186b66ec2671",
+    "generator_version": "53"
   }
 }

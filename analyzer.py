@@ -31,7 +31,8 @@ from sharding import shard_all
 # 每算子 roofline
 # ---------------------------------------------------------------------------
 def eval_op(op, hw: HwInfo, mat_flops: float, vec_flops: float,
-            word_bytes: float = 2.0, comm_group: int | None = None) -> dict:
+            word_bytes: float = 2.0, comm_group: int | None = None,
+            comm_group_ep: int | None = None) -> dict:
     """单个算子的 roofline。返回完整行（含 channel / bound / resident / time）。
 
     - 计算通道（compute_channel）：GEMM 族走 tensor core（按 K/wave 判大/小），
@@ -42,8 +43,11 @@ def eval_op(op, hw: HwInfo, mat_flops: float, vec_flops: float,
     """
     is_comm = op.name.startswith("allreduce") or op.name == "all2all"
     if is_comm:
-        # allreduce 跨副本内的 tp 组（不是全部设备）；all2all 跨 ep 组
-        grp = comm_group if comm_group else hw.device_count
+        # ag/rs 跨副本内的 tp 组；all2all 跨 ep 组
+        if op.name == "all2all":
+            grp = comm_group_ep if comm_group_ep else hw.device_count
+        else:
+            grp = comm_group if comm_group else hw.device_count
         lat = allreduce_latency(hw, op.bytes_total, grp)
         # 互联走 L3（设计原则 data_path: L3，不过 L2）：
         # 数据从 L3（激活介质）读出、归约后写回 —— 与链路传输流水重叠，取 max
@@ -123,7 +127,8 @@ def analyze(model_path, hw_path, cfg_path) -> dict:
     # 切分策略：按 runtime 的 tp/dp/ep 把算子切成单卡视角（策略独立于算子公式）
     ops = shard_all(ops, run, spec.params)
     rows = [eval_op(op, hw, ps["matrix_flops"], ps["vector_flops"],
-                   word_bytes=W, comm_group=run.tp) for op in ops]
+                   word_bytes=W, comm_group=run.tp,
+                   comm_group_ep=max(run.ep, 1)) for op in ops]
 
     # 卡时间复用：需求超卡数 → 副本共卡分抢，一切时间按比例放大（不是错误）
     slowdown = resource_slowdown(run, hw.device_count)
