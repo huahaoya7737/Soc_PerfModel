@@ -69,8 +69,15 @@ _COMM = ("allreduce", "all2all", "all_gather", "reduce_scatter")
 
 # 分片区（SP 序列并行）：reduce_scatter 之后、all_gather 之前的算子
 # —— 在 [M/tp, d] 分片上跑（norm/hc/router），激活与计算 ÷ tp
+# ★ 数据本地性：输入由本卡上一环节产出（不需要其他 core 供数）
+#   → 访存走 L1（elementwise 通道，见 hw_model.memory_path）
 _SHARD = ("attn_norm", "ffn_norm", "hc_pre_attn", "hc_post_attn",
           "hc_pre_ffn", "hc_post_ffn", "router", "glm_router")
+
+
+def is_shard_op(name: str) -> bool:
+    """该算子是否在 SP 分片区（数据本地 → 激活走 L1）"""
+    return name in _SHARD
 
 
 def shard_op(op, run, params: dict):

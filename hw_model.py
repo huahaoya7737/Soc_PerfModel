@@ -459,7 +459,7 @@ def memory_path(hw: HwInfo, traffic: float, bytes_weights: float = 0.0,
 
     - 权重（静态、可预取）：放得下 L1 → L1 暂存道（预取，1×）；
       放不下 → HBF → 寄存器直达（不过 L1）
-    - 元素级算子（norm/softmax/激活/hc_post，vector 通道）：
+    - 分片区算子（数据本地性：SP 分片的 norm/hc/router，输入本地产出）：
       激活/写回 → L1 处理（收发都过 L1，流式）
     - GEMM/规约类（tensor 通道）激活/写回：LPDDR → 寄存器直达（不流经 L1）
     - （L2 未屏蔽时可作为权重的更大暂存级；本阶段屏蔽）
@@ -498,7 +498,7 @@ def memory_path(hw: HwInfo, traffic: float, bytes_weights: float = 0.0,
     # ---- 激活/写回道 ----
     if a_part > 0:
         if elementwise:
-            # 元素级算子（norm/softmax/激活/hc_post）：数据在 L1 里处理
+            # 分片区算子（数据本地，无需其他 core 供数）：在 L1 里处理
             # —— 收发都过 L1（流式，不作容量驻留判定）
             if l1 is not None and l1.bandwidth > 0:
                 out.append(("L1", l1.bandwidth, a_part,

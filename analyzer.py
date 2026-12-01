@@ -24,7 +24,7 @@ from ops.compiler import (apply_weight_storage, compile_ops, estimate_params,
                           load_model_spec, load_run, model_weight_bytes,
                           op_report, resource_slowdown, summarize,
                           validate_parallel, validate_splittability)
-from sharding import shard_all
+from sharding import is_shard_op, shard_all
 
 
 # ---------------------------------------------------------------------------
@@ -74,9 +74,10 @@ def eval_op(op, hw: HwInfo, mat_flops: float, vec_flops: float,
     # 访存侧：总流量 = 读入 + 写回（真实端到端：数据读到片上、算完写回 DRAM）
     traffic = op.bytes_total + op.bytes_write
 
-    # 元素级（vector 通道）算子：激活走 L1；GEMM 类：L3 直达
+    # 数据本地性（elementwise）：SP 分片区算子（输入本地产出，无需其他
+    # core 供数）→ 激活走 L1；其余（ag 后全量 / dispatch / LPDDR 驻留）→ L3
     path = memory_path(hw, traffic, bytes_weights=op.bytes_weights,
-                       elementwise=(channel == "vector"))
+                       elementwise=is_shard_op(op.name))
     # 逐级耗时取最大者（流水线口径：最慢那一级决定）
     t_memory = max((t for _n, _b, _lt, t in path), default=0.0)
     # 供数级/生效带宽：从 path 推导（L3 时显示介质名）

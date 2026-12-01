@@ -84,16 +84,16 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 | dsa_indexer | 268.704 | 0.4% | tensor | LPDDR | 8.56e+09 | 2.82e+09 | compute |
 | all_gather | 203.669 | 0.3% | — | LPDDR↔链路 | 1.65e+10 | 0 | comm |
 | reduce_scatter | 203.669 | 0.3% | — | LPDDR↔链路 | 1.65e+10 | 0 | comm |
-| glm_router | 163.209 | 0.2% | tensor | LPDDR | 3.07e+10 | 6.38e+08 | compute |
+| glm_router | 163.209 | 0.2% | tensor | L1 | 3.07e+10 | 6.38e+08 | compute |
 | dsa_q_a_norm | 84.857 | 0.1% | tensor | LPDDR | 2.12e+10 | 0 | memory |
 | attn_norm | 27.181 | 0.0% | **vector** | L1 | 3.18e+10 | 0 | compute |
 | ffn_norm | 27.181 | 0.0% | **vector** | L1 | 3.18e+10 | 0 | compute |
 | dsa_kv_a_norm | 21.238 | 0.0% | tensor | LPDDR | 5.3e+09 | 0 | memory |
+| final_norm | 3.222 | 0.0% | **vector** | LPDDR | 8.05e+08 | 0 | memory |
 | embedding | 1.611 | 0.0% | tensor | HBF+LPDDR | 4.03e+08 | 4.03e+08 | memory |
-| final_norm | 0.688 | 0.0% | **vector** | L1 | 8.05e+08 | 0 | compute |
 | kv_write | 0.002 | 0.0% | tensor | LPDDR | 3.93e+05 | 0 | memory |
 
-瓶颈分布: compute 主导 16 类 / memory 主导 7 类算子
+瓶颈分布: compute 主导 15 类 / memory 主导 8 类算子
 
 
 ## 逐算子分解（decode，按算子聚合 ×78 层）
@@ -112,7 +112,7 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 | dsa_q_a_proj | 0.331 | 0.2% | tensor | LPDDR | 5.05e+08 | 1.29e+06 | compute |
 | dsa_kv_a_proj | 0.280 | 0.2% | tensor | LPDDR | 1.48e+08 | 3.64e+05 | compute |
 | dsa_sparse_softmax | 0.202 | 0.1% | **vector** | — | 0 | 0 | compute |
-| glm_router | 0.120 | 0.1% | tensor | LPDDR | 1.27e+08 | 1.56e+05 | compute |
+| glm_router | 0.120 | 0.1% | tensor | L1 | 1.27e+08 | 1.56e+05 | compute |
 | all_gather | 0.074 | 0.0% | — | LPDDR↔链路 | 4.03e+06 | 0 | comm |
 | reduce_scatter | 0.074 | 0.0% | — | LPDDR↔链路 | 4.03e+06 | 0 | comm |
 | dsa_indexer | 0.066 | 0.0% | tensor | LPDDR | 1.09e+08 | 6.88e+05 | compute |
@@ -121,10 +121,10 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 | attn_norm | 0.007 | 0.0% | **vector** | L1 | 7.77e+06 | 0 | compute |
 | ffn_norm | 0.007 | 0.0% | **vector** | L1 | 7.77e+06 | 0 | compute |
 | kv_write | 0.002 | 0.0% | tensor | LPDDR | 3.93e+05 | 0 | memory |
+| final_norm | 0.001 | 0.0% | **vector** | LPDDR | 1.97e+05 | 0 | memory |
 | embedding | 0.001 | 0.0% | tensor | LPDDR | 9.83e+04 | 9.83e+04 | memory |
-| final_norm | 0.000 | 0.0% | **vector** | L1 | 1.97e+05 | 0 | compute |
 
-瓶颈分布: compute 主导 11 类 / memory 主导 12 类算子
+瓶颈分布: compute 主导 10 类 / memory 主导 13 类算子
 
 ## 数据通路（prefill，按路径去重）
 
@@ -133,8 +133,10 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 | 路径 | 计算单元 | 占比 | 瓶颈构成 | 读 | 写 | 算子 |
 |------|---------|-----:|---------|----:|----:|------|
 | DRAM → 计算 | tensor | 85.0% | 算力受限 100% | 9.05e+11 | 2.02e+11 | dsa_kv_a_norm, dsa_o_proj, dsa_q_a_norm, dsa_sparse_qk, dsa_sparse_v 等 10 个 |
-| L1 → DRAM → 计算 | tensor | 10.9% | 算力受限 100% | 1.19e+11 | 1.27e+11 | dsa_indexer, dsa_kv_a_proj, dsa_kv_b_proj, dsa_q_a_proj, dsa_q_b_proj 等 6 个 |
-| L1 → 计算 | vector | 1.3% | 算力受限 100% | 6.44e+10 | 0 | attn_norm, dsa_sparse_softmax, ffn_norm, final_norm |
+| L1 → DRAM → 计算 | tensor | 10.7% | 算力受限 100% | 8.8e+10 | 1.26e+11 | dsa_indexer, dsa_kv_a_proj, dsa_kv_b_proj, dsa_q_a_proj, dsa_q_b_proj |
+| L1 → 计算 | vector | 1.3% | 算力受限 100% | 6.36e+10 | 0 | attn_norm, dsa_sparse_softmax, ffn_norm |
+| L1 → 计算 | tensor | 0.2% | 算力受限 100% | 3.07e+10 | 6.38e+08 | glm_router |
+| DRAM → 计算 | vector | 0.0% | 访存受限 100% | 8.05e+08 | 0 | final_norm |
 
 ## 启用算子报告（核对用）
 
