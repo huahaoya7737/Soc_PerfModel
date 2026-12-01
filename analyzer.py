@@ -127,6 +127,10 @@ def analyze(model_path, hw_path, cfg_path) -> dict:
     ops = compile_ops(spec, run, W)
     # 权重精度：按 model YAML 的 weight_storage 组件精度缩放权重字节
     apply_weight_storage(ops, spec, W)
+    # 分量口径（驻留用）：专家权重走 ep 切，注意力/稠密/嵌入走 tp 切。
+    # 此处取【全量视角】（切分前、含精度）的专家权重量
+    w_expert_full = sum(o.bytes_weights for o in ops
+                        if o.phase == "prefill" and "expert" in o.name)
     # 切分策略：按 runtime 的 tp/dp/ep 把算子切成单卡视角（策略独立于算子公式）
     ops = shard_all(ops, run, spec.params)
     rows = [eval_op(op, hw, ps["matrix_flops"], ps["vector_flops"],
@@ -150,15 +154,19 @@ def analyze(model_path, hw_path, cfg_path) -> dict:
         # 驻留（storage）：优先用 config 的 weight_storage.total_bytes（HF 标注的
         # 混精度实际存储），否则退回 总参数 × W
         "weights_bytes": model_weight_bytes(spec, W),
+        "weights_expert_bytes": w_expert_full,
         "kv_peak_bytes": cap["kv_peak_bytes"],
     }
-    # 每卡驻留：权重 = 总量 × dp ÷ (tp×ep)；
+    # 每卡权重驻留（分量式，与切分规则一致）：
+    #   非专家（注意力/稠密/嵌入）÷ tp + 专家 ÷ ep，共卡 dp 副本再 ×dp
     # KV = 复制或切分（kvH < tp 时 MQA/GQA 复制整份；kvH ≥ tp 时按头切分）
+    ep_eff = max(run.ep, 1) if spec.is_moe else 1
+    pc_weights = ((summary["weights_bytes"] - summary["weights_expert_bytes"]) / max(run.tp, 1)
+                  + summary["weights_expert_bytes"] / ep_eff) * run.dp
     kvH = spec.params.get("num_key_value_heads") or spec.params.get("num_attention_heads") or 1
     kv_frac = 1.0 if kvH < run.tp else 1.0 / run.tp
-    fits = check_fits(hw, summary["weights_bytes"] * run.dp,
-                      kv_bytes=summary["kv_peak_bytes"] * kv_frac,
-                      split=run.tp * (run.ep if spec.is_moe else 1))
+    fits = check_fits(hw, pc_weights,
+                      kv_bytes=summary["kv_peak_bytes"] * kv_frac, split=1)
 
     ttft = sum(r["time_s"] for r in rows if r["phase"] == "prefill")
     tpot = sum(r["time_s"] for r in rows if r["phase"] == "decode")
@@ -234,15 +242,20 @@ def print_report(res: dict) -> str:
             ap(f">   - {k}: {v if not isinstance(v, list) else f'逐层不同（{len(v)} 项）'}")
     w_name = (hw.weights_level.type or "L3").upper() if hw.weights_level else "L3"
     a_name = (hw.activations_level.type or "L3").upper() if hw.activations_level else "L3"
-    split = run.tp * (run.ep if mc.is_moe else 1)
-    pc_w = s['weights_bytes'] * run.dp / split / 1e9
+    # 分量式驻留：非专家 ÷tp + 专家 ÷ep（与切分规则一致）；dp 副本再 ×dp
+    ep_eff = max(run.ep, 1) if mc.is_moe else 1
+    w_exp = s.get('weights_expert_bytes', 0.0)
+    w_oth = s['weights_bytes'] - w_exp
+    pc_w = (w_oth / max(run.tp, 1) + w_exp / ep_eff) * run.dp / 1e9
     kvH = mc.params.get("num_key_value_heads") or mc.params.get("num_attention_heads") or 1
     kv_frac = 1.0 if kvH < run.tp else 1.0 / run.tp
     pc_kv = s['kv_peak_bytes'] * kv_frac / 1e9
     w_cap = (hw.weights_level.capacity / 1e9) if hw.weights_level else 0
     a_cap = (hw.activations_level.capacity / 1e9) if hw.activations_level else 0
     ap(f"- 显存需求（每卡私有 L3；权重→{w_name}，激活/KV→{a_name}）: "
-       f"权重 {_fmt(s['weights_bytes']/1e9, ' GB')}÷{split}"
+       f"权重 {_fmt(s['weights_bytes']/1e9, ' GB')}"
+       f" = 非专家 {_fmt(w_oth/1e9, ' GB')}÷{run.tp} + 专家 {_fmt(w_exp/1e9, ' GB')}÷{ep_eff}"
+       f"{'×dp' if run.dp > 1 else ''}"
        f" = 每卡 {_fmt(pc_w, ' GB')}/{w_cap:.0f} GB + "
        f"KV 总 {_fmt(s['kv_peak_bytes']/1e9, ' GB')}"
        f"（{'整份复制（MQA/GQA 头少于 tp）' if kv_frac == 1.0 else f'按头 ÷{run.tp}'}）"
