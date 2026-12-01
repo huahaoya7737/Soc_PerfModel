@@ -41,7 +41,10 @@ def eval_op(op, hw: HwInfo, mat_flops: float, vec_flops: float,
     - 驻留：按通路判定——权重放得下 L1 则暂存 L1；否则 HBF/LPDDR 直达
     - 通信行（allreduce / all2all）：bytes 不计带宽，走通信延迟公式
     """
-    is_comm = op.name.startswith("allreduce") or op.name == "all2all"
+    # 通信算子：allreduce（弃用）/ all2all（ep 组）/ all_gather / reduce_scatter（tp 组）
+    # —— 四者都走链路 ring 公式 + L3 中转取 max
+    is_comm = (op.name.startswith("allreduce") or op.name == "all2all"
+               or op.name in ("all_gather", "reduce_scatter"))
     if is_comm:
         # ag/rs 跨副本内的 tp 组；all2all 跨 ep 组
         if op.name == "all2all":

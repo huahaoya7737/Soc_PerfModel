@@ -20,9 +20,9 @@
 
 | 指标 | 值 |
 |------|-----|
-| **TTFT** | **6.76e+04 ms** |
+| **TTFT** | **6.787e+04 ms** |
 | **TPOT** | **174.4 ms/token** |
-| E2E（首 token+后续） | 1.567e+05 ms |
+| E2E（首 token+后续） | 1.57e+05 ms |
 
 ### 计时口径
 
@@ -69,11 +69,11 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 
 | op | time(ms) | 占比 | 通道 | 供数级 | 读 | 写 | bound |
 |----|---------:|-----:|------|--------|----:|----:|-------|
-| glm_expert_mlp | 35,253.092 | 52.2% | tensor | HBF+LPDDR | 7.83e+11 | 1.38e+11 | compute |
-| dsa_o_proj | 10,857.677 | 16.1% | tensor | HBF+LPDDR | 8.88e+10 | 1.59e+10 | compute |
+| glm_expert_mlp | 35,253.092 | 51.9% | tensor | HBF+LPDDR | 7.83e+11 | 1.38e+11 | compute |
+| dsa_o_proj | 10,857.677 | 16.0% | tensor | HBF+LPDDR | 8.88e+10 | 1.59e+10 | compute |
 | dsa_sparse_qk | 4,524.032 | 6.7% | tensor | LPDDR | 6.63e+08 | 0 | compute |
 | dsa_sparse_v | 4,524.032 | 6.7% | tensor | LPDDR | 0 | 4.24e+10 | compute |
-| dsa_q_b_proj | 3,619.226 | 5.4% | tensor | LPDDR | 1.19e+10 | 4.24e+10 | compute |
+| dsa_q_b_proj | 3,619.226 | 5.3% | tensor | LPDDR | 1.19e+10 | 4.24e+10 | compute |
 | dsa_kv_b_proj | 1,583.411 | 2.3% | tensor | LPDDR | 3.23e+09 | 7.42e+10 | compute |
 | all2all | 1,509.972 | 2.2% | — | LPDDR↔链路 | 1.22e+11 | 0 | comm |
 | dsa_q_a_proj | 1,357.210 | 2.0% | tensor | LPDDR | 3.23e+10 | 5.3e+09 | compute |
@@ -82,12 +82,12 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 | dsa_sparse_softmax | 828.375 | 1.2% | **vector** | — | 0 | 0 | compute |
 | dsa_kv_a_proj | 381.715 | 0.6% | tensor | LPDDR | 3.19e+10 | 1.49e+09 | compute |
 | dsa_indexer | 268.704 | 0.4% | tensor | LPDDR | 8.56e+09 | 2.82e+09 | compute |
+| all_gather | 203.669 | 0.3% | — | LPDDR↔链路 | 1.65e+10 | 0 | comm |
+| reduce_scatter | 203.669 | 0.3% | — | LPDDR↔链路 | 1.65e+10 | 0 | comm |
 | glm_router | 163.209 | 0.2% | tensor | LPDDR | 3.07e+10 | 6.38e+08 | compute |
 | attn_norm | 127.270 | 0.2% | **vector** | LPDDR | 3.18e+10 | 0 | memory |
 | ffn_norm | 127.270 | 0.2% | **vector** | LPDDR | 3.18e+10 | 0 | memory |
 | dsa_q_a_norm | 84.857 | 0.1% | tensor | LPDDR | 2.12e+10 | 0 | memory |
-| all_gather | 66.068 | 0.1% | tensor | LPDDR | 1.65e+10 | 0 | memory |
-| reduce_scatter | 66.068 | 0.1% | tensor | LPDDR | 1.65e+10 | 0 | memory |
 | dsa_kv_a_norm | 21.238 | 0.0% | tensor | LPDDR | 5.3e+09 | 0 | memory |
 | final_norm | 3.222 | 0.0% | **vector** | LPDDR | 8.05e+08 | 0 | memory |
 | embedding | 1.611 | 0.0% | tensor | HBF+LPDDR | 4.03e+08 | 4.03e+08 | memory |
@@ -113,12 +113,12 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 | dsa_kv_a_proj | 0.280 | 0.2% | tensor | LPDDR | 1.48e+08 | 3.64e+05 | compute |
 | dsa_sparse_softmax | 0.202 | 0.1% | **vector** | — | 0 | 0 | compute |
 | glm_router | 0.120 | 0.1% | tensor | LPDDR | 1.27e+08 | 1.56e+05 | compute |
+| all_gather | 0.074 | 0.0% | — | LPDDR↔链路 | 4.03e+06 | 0 | comm |
+| reduce_scatter | 0.074 | 0.0% | — | LPDDR↔链路 | 4.03e+06 | 0 | comm |
 | dsa_indexer | 0.066 | 0.0% | tensor | LPDDR | 1.09e+08 | 6.88e+05 | compute |
 | attn_norm | 0.063 | 0.0% | **vector** | LPDDR | 7.77e+06 | 0 | memory |
 | ffn_norm | 0.063 | 0.0% | **vector** | LPDDR | 7.77e+06 | 0 | memory |
 | dsa_q_a_norm | 0.052 | 0.0% | tensor | LPDDR | 5.18e+06 | 0 | memory |
-| all_gather | 0.049 | 0.0% | tensor | LPDDR | 4.03e+06 | 0 | memory |
-| reduce_scatter | 0.049 | 0.0% | tensor | LPDDR | 4.03e+06 | 0 | memory |
 | dsa_kv_a_norm | 0.037 | 0.0% | tensor | LPDDR | 1.29e+06 | 0 | memory |
 | kv_write | 0.002 | 0.0% | tensor | LPDDR | 3.93e+05 | 0 | memory |
 | final_norm | 0.001 | 0.0% | **vector** | LPDDR | 1.97e+05 | 0 | memory |
@@ -132,7 +132,7 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 
 | 路径 | 计算单元 | 占比 | 瓶颈构成 | 读 | 写 | 算子 |
 |------|---------|-----:|---------|----:|----:|------|
-| DRAM → 计算 | tensor | 85.3% | 算力受限 100% | 9.38e+11 | 2.02e+11 | all_gather, dsa_kv_a_norm, dsa_o_proj, dsa_q_a_norm, dsa_sparse_qk 等 12 个 |
+| DRAM → 计算 | tensor | 84.7% | 算力受限 100% | 9.05e+11 | 2.02e+11 | dsa_kv_a_norm, dsa_o_proj, dsa_q_a_norm, dsa_sparse_qk, dsa_sparse_v 等 10 个 |
 | L1 → DRAM → 计算 | tensor | 10.9% | 算力受限 100% | 1.19e+11 | 1.27e+11 | dsa_indexer, dsa_kv_a_proj, dsa_kv_b_proj, dsa_q_a_proj, dsa_q_b_proj 等 6 个 |
 | L1 → 计算 | vector | 1.2% | 算力受限 100% | 0 | 0 | dsa_sparse_softmax |
 | DRAM → 计算 | vector | 0.4% | 访存受限 100% | 6.44e+10 | 0 | attn_norm, ffn_norm, final_norm |
