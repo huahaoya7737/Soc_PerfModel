@@ -361,25 +361,27 @@ def _allreduce(ctx: OpCtx):
     when=lambda c: (c.get("ep", default=1) or 1) > 1 and not _is_dense_mlp(c),
     needs=("moe.num_experts_per_tok",))
 def _all2all(ctx: OpCtx):
-    """MoE 层的专家分发/汇合（ep 组内）
+    """MoE 层的专家分发/汇合（全量视角的数据体）
 
-    dispatch：本卡分片的 (m/tp)·k 个 token-expert 对发往专家所在卡
-    combine：专家结果送回 token 所在卡（同流量）
-    (ep-1)/ep = 远端比例（均匀路由下 1/ep 的对恰好落在本卡）
+    dispatch：M·k 个 token-expert 对各携带 d（激活）发往专家所在卡
+    combine：专家结果（d）送回 token 所在卡 —— 两趟，总流量 2·M·k·d
+    每卡通信量 = 全量 ÷dp ÷tp ×(ep-1)/ep（sharding 层推导：
+    本卡分片 M/dp/tp 的 k 个对 × 远端比例 (ep-1)/ep）
     """
     d = ctx.get("hidden_size")
     k = ctx.get("moe", "num_experts_per_tok")
-    ep = ctx.get("ep", default=1) or 1
-    b = 2 * (ctx.m / ctx.tp) * k * d * ctx.W * (ep - 1) / ep
+    b = 2 * ctx.m * k * d * ctx.W
     return OpShape("all2all", ctx.phase, 0.0, b,
-                   layer=ctx.layer, note=f"EP×{ep} dispatch+combine")
+                   layer=ctx.layer, note="EP dispatch+combine")
 
 
 @op("all_gather", family="common", doc="SP: 分片→全量（attention 前全拼回）",
     when=lambda c: c.tp > 1)
 def _all_gather(ctx: OpCtx):
+    """全量视角：被聚合的数据体 M·d。
+    每卡接收 (tp-1)/tp 份 —— 由 sharding 层缩放。"""
     d = ctx.get("hidden_size")
-    b = ctx.m * d * ctx.W * (ctx.tp - 1) / ctx.tp
+    b = ctx.m * d * ctx.W
     rows = [OpShape("all_gather", ctx.phase, 0.0, b,
                     layer=ctx.layer, note="attention 前（QKV 列并行需全量）")]
     if _is_dense_mlp(ctx):
@@ -391,8 +393,10 @@ def _all_gather(ctx: OpCtx):
 @op("reduce_scatter", family="common", doc="SP: 归约+分片（attention 后）",
     when=lambda c: c.tp > 1)
 def _reduce_scatter(ctx: OpCtx):
+    """全量视角：被归约散射的数据体 M·d。
+    每卡发送 (tp-1)/tp 份 —— 由 sharding 层缩放。"""
     d = ctx.get("hidden_size")
-    b = ctx.m * d * ctx.W * (ctx.tp - 1) / ctx.tp
+    b = ctx.m * d * ctx.W
     rows = [OpShape("reduce_scatter", ctx.phase, 0.0, b,
                     layer=ctx.layer, note="attention 后（部分和归约+散射成分片）")]
     if _is_dense_mlp(ctx):

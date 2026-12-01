@@ -97,12 +97,26 @@ def shard_op(op, run, params: dict):
     dp = max(getattr(run, "dp", 1), 1)
     name = op.name
 
-    # ---- 通信原语：字节 ∝ 每副本激活（÷dp）；公式自带 tp 语义 ----
-    if name.startswith(_COMM):
-        if dp <= 1:
-            return op
-        return replace(op, bytes_total=op.bytes_total / dp,
-                       note=(op.note + f"｜dp÷{dp}") if op.note else f"dp÷{dp}")
+    # ---- 通信原语：ops 给全量数据体，此处推导每卡通信量 ----
+    if name in _COMM:
+        ep = max(getattr(run, "ep", 1), 1)
+        b = op.bytes_total
+        tag = []
+        if name in ("all_gather", "reduce_scatter"):
+            # 每卡收/发 (tp-1)/tp 份（自己那 1/tp 份不走网络）
+            b *= (tp - 1) / tp if tp > 1 else 0.0
+            tag.append(f"×{(tp - 1)}/{tp}")
+        elif name == "all2all":
+            # 本卡分片 M/dp/tp 的 k 个对 × 远端比例 (ep-1)/ep，两趟已含在全量里
+            b /= tp
+            b *= (ep - 1) / ep if ep > 1 else 0.0
+            tag.append(f"÷{tp}×{(ep - 1)}/{ep}")
+        if dp > 1:
+            b /= dp
+            tag.append(f"dp÷{dp}")
+        return replace(op, bytes_total=b,
+                       note=(op.note + "｜" + "｜".join(t for t in tag if t))
+                       if tag else op.note)
 
     if dp <= 1 and tp <= 1:
         return op
