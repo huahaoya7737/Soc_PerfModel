@@ -247,7 +247,8 @@ Markdown 报告：硬件派生信息、参数量与显存需求、TTFT/TPOT、�
 ② 数据分两类、各自直达寄存器（L1 只是权重暂存地，不流经）：
      权重（静态可预取）：放得下 L1 → 暂存（lat_l1 + w/bw_l1）
                         放不下 → HBF 直达（lat_hbf + w/bw_hbf）
-     激活/KV/写回（上游产出 = 前置依赖，无法预取）→ LPDDR 直达寄存器
+     元素级算子（norm/softmax/激活，vector 通道）→ 激活走 L1（收发都过）
+     GEMM/规约类（tensor 通道）激活/写回 → LPDDR 直达寄存器
 
 ③ t_op = max(t_comp, t_w, t_a)   # roofline 分段选择
      = 性能域的 min(峰值×eff, 带宽×AI)——同一式两种写法

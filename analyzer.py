@@ -74,7 +74,9 @@ def eval_op(op, hw: HwInfo, mat_flops: float, vec_flops: float,
     # 访存侧：总流量 = 读入 + 写回（真实端到端：数据读到片上、算完写回 DRAM）
     traffic = op.bytes_total + op.bytes_write
 
-    path = memory_path(hw, traffic, bytes_weights=op.bytes_weights)
+    # 元素级（vector 通道）算子：激活走 L1；GEMM 类：L3 直达
+    path = memory_path(hw, traffic, bytes_weights=op.bytes_weights,
+                       elementwise=(channel == "vector"))
     # 逐级耗时取最大者（流水线口径：最慢那一级决定）
     t_memory = max((t for _n, _b, _lt, t in path), default=0.0)
     # 供数级/生效带宽：从 path 推导（L3 时显示介质名）

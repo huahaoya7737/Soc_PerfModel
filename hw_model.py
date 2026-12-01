@@ -451,16 +451,17 @@ def _role_or_fallback(hw: HwInfo, role: str, part: float) -> MemLevel | None:
     return None
 
 
-def memory_path(hw: HwInfo, traffic: float,
-                bytes_weights: float = 0.0) -> list[tuple[str, float, float, float]]:
+def memory_path(hw: HwInfo, traffic: float, bytes_weights: float = 0.0,
+                elementwise: bool = False) -> list[tuple[str, float, float, float]]:
     """数据通路，逐道返回 (级名, 带宽, 该道流量, 耗时)
 
     **口径（2026-11-30）——L1 不再是流经路径，只是【权重的暂存地】**：
 
     - 权重（静态、可预取）：放得下 L1 → L1 暂存道（预取，1×）；
       放不下 → HBF → 寄存器直达（不过 L1）
-    - 激活 / KV / 写回（上游产出 = 前置依赖，无法预取进 L1）
-      → LPDDR → 寄存器直达，一律不流经 L1
+    - 元素级算子（norm/softmax/激活/hc_post，vector 通道）：
+      激活/写回 → L1 处理（收发都过 L1，流式）
+    - GEMM/规约类（tensor 通道）激活/写回：LPDDR → 寄存器直达（不流经 L1）
     - （L2 未屏蔽时可作为权重的更大暂存级；本阶段屏蔽）
 
     **L3 放置的设计原则**（hardware.yaml 的 role 字段）：
@@ -494,12 +495,20 @@ def memory_path(hw: HwInfo, traffic: float,
                 out.append((lvl.name, lvl.bandwidth, w_part,
                             lvl.latency + w_part / lvl.bandwidth))
 
-    # ---- 激活/写回道：上游产出，LPDDR 直达寄存器（不流经 L1）----
+    # ---- 激活/写回道 ----
     if a_part > 0:
-        lvl = _role_or_fallback(hw, "activations", a_part)
-        if lvl is not None and lvl.bandwidth > 0:
-            out.append((lvl.name, lvl.bandwidth, a_part,
-                        lvl.latency + a_part / lvl.bandwidth))
+        if elementwise:
+            # 元素级算子（norm/softmax/激活/hc_post）：数据在 L1 里处理
+            # —— 收发都过 L1（流式，不作容量驻留判定）
+            if l1 is not None and l1.bandwidth > 0:
+                out.append(("L1", l1.bandwidth, a_part,
+                            l1.latency + a_part / l1.bandwidth))
+        else:
+            # GEMM/规约类：上游产出，LPDDR 直达寄存器（不流经 L1）
+            lvl = _role_or_fallback(hw, "activations", a_part)
+            if lvl is not None and lvl.bandwidth > 0:
+                out.append((lvl.name, lvl.bandwidth, a_part,
+                            lvl.latency + a_part / lvl.bandwidth))
     return out
 
 

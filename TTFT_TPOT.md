@@ -120,9 +120,11 @@ if weight_bytes <= l1_capacity:                # 放得下 L1 → 暂存（预�
 else:                                          # 放不下 → HBF 直达寄存器
     t_w = lat_hbf  + weight_bytes / bw_hbf
 
-# 激活道（上游产出 = 前置依赖，无法预取进 L1）：
-#     激活读 + KV + 写回 → LPDDR 直达寄存器（不流经 L1）
-t_a = lat_lpddr + (act_in_bytes + act_out_bytes) / bw_lpddr
+# 激活道（按算子类型分路）：
+#   元素级（norm/softmax/激活，vector 通道）→ L1 处理（收发都过 L1）
+#   GEMM/规约类（tensor 通道）→ LPDDR 直达寄存器（不流经 L1）
+t_a = lat_l1 + (act_in + act_out) / bw_l1                # elementwise
+   或 lat_lpddr + (act_in + act_out) / bw_lpddr          # GEMM 类
 
 t_memory = max(t_w, t_a)                # 两道并行，取慢者
 ```
