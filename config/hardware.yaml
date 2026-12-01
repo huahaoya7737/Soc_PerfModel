@@ -1,24 +1,13 @@
-# hardware: h100_sxm × 4 + NVLink3
-# 来源：飞书「硬件config」文档（2026-11-26 更新）
-#
-# schema 变化：tensor / vector / L1 从设备级改为**每 NPU core** 参数：
-#   - npu_core_count: 16（每设备 16 个 NPU core）
-#   - tensor.peak / vector.peak 为每核峰值（聚合 = 每核 × 16）
-#   - tensor.size = 每核脉动阵列 16×N×K（wave 判定用阵列维度）
-#   - L1 为每核私有 2MB
-#   L2 / L3 / 互联仍为设备级
-#
-# ⚠️ L1 带宽文档未给，按旧设备级 1TB/s ÷ 16 = 每核 62.5GB/s 推导（待修正）
-name: h100_sxm
-device_count: 4
+name: genvixion_npu
+device_count: 2
 
 interconnect:
   data_path: L3                # 设计原则：NPU 互联数据直达 L3（不过 L2）
   link:
-    name: NVLink3
-    bandwidth_per_direction_byte: 25.0e+9      # 单向 25 GB/s
-    latency_second: 8.92e-6
-  link_count_per_device: 12
+    name: pcie
+    bandwidth_per_direction_byte: 3.8e+9
+    latency_second: 300e-9
+  link_count_per_device: 16
   topology: FC
 
 device:
@@ -26,11 +15,11 @@ device:
 
   # --- 矩阵引擎（每核）---
   tensor:
-    size: [16, 16, 16]            # 每核脉动阵列 M×N×K（wave 判定用）
-    peak:                          # 每核峰值（聚合 ×16 = 989/1979/1979 TFLOPS）
-      bf16: 6.18125e+13
-      fp8_e4m3: 1.236875e+14
-      int8: 1.236875e+14
+    size: [16, 16, 8]            # 每核脉动阵列 M×N×K（wave 判定用）
+    peak:                          
+      bf16: 2e+12
+      fp8_e4m3: 8e+12
+      int8: 8e+12
     eff:                           # 效率因子（达成率，0–1）
       large_gemm: 0.75
       small_gemm: 0.25
@@ -42,8 +31,8 @@ device:
 
   # --- 向量单元（每核）---
   vector:
-    peak:                          # 每核峰值（聚合 ×16 = 67 TFLOPS）
-      bf16: 4.1875e+12
+    peak:                          # 每核峰值
+      bf16: 256e+9
     eff:
       default: 0.5
 
@@ -54,21 +43,25 @@ device:
     L1:
       per_core: true               # 每核私有
       capacity: 2MB
-      bandwidth: 62.5GB            # ← 推导值（旧 1TB/s ÷16），文档未给
+      bandwidth: 128GB             #
+      latency: 10e-9
     L2:                            # 设备级共享（hw_model 本阶段屏蔽，config 保留）
       capacity: 32MB
       bandwidth: 1TB
+      latency: 30e-9
     L3:                            # 分级：HBF + LPDDR
       # 设计原则（用户规定）：
       #   模型权重 → HBF（大容量冷存储，流式读）
       #   激活 + KV → LPDDR（带 cache 的热数据层）
       - type: hbf
         role: weights
-        bandwidth: 1TB
+        bandwidth: 600GB
         capacity: 512GB
         with_cache: false
+        latency: 3000e-9
       - type: lpddr
         role: activations
-        bandwidth: 500GB
+        bandwidth: 250GB
+        latency: 400e-9
         capacity: 64GB
         with_cache: true

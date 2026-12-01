@@ -6,6 +6,6 @@ run:
   batch_size: 8                # B（常规服务批量：并发 8 请求）
   input_seq_len: 4096          # S（→ TTFT）
   output_seq_len: 512          # So（→ KV 增长 / TPOT）
-  tp: 4                        # 张量并行（副本内共卡：注意力 N/tp + 专家 E/tp）
+  tp: 2                        # attention 列并行（2 卡）
   dp: 1                        # 数据并行（切请求：批量 ÷dp，副本独占卡组）
-  ep: 4                        # MoE 专家并行（attention tp + MoE ep 共卡设计）
+  ep: 2                        # MoE 专家并行（与 tp 共卡：max(tp,ep) ≤ 2）

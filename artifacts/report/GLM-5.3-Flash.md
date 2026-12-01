@@ -1,28 +1,28 @@
 # PerfModel 分析报告
-- 模型: GLM-5.3-Flash（MoE） · glm 算子族 × 硬件: h100_sxm（4 设备，用 4 = dp1×max(tp4,ep4)）
-- 配置: precision=bf16 bs=8 S=4096 So=512 tp=4 dp=1 ep=4
+- 模型: GLM-5.3-Flash（MoE） · glm 算子族 × 硬件: genvixion_npu（2 设备，用 2 = dp1×max(tp2,ep2)）
+- 配置: precision=bf16 bs=8 S=4096 So=512 tp=2 dp=1 ep=2
 
 ### 硬件
-- Tensor 峰值: bf16 989 TFLOPS / fp8_e4m3 1,979 TFLOPS / int8 1,979 TFLOPS
+- Tensor 峰值: bf16 32 TFLOPS / fp8_e4m3 128 TFLOPS / int8 128 TFLOPS
 - 效率因子: large_gemm 0.75 / small_gemm 0.25 / attention 0.55 / default 0.60
 - 存储层级（每卡私有，非共享池——跨 NPU 只能走互联）:
-    - L1: 1,000 GB/s, 32 MB
+    - L1: 2,048 GB/s, 32 MB
     - L2: 1,000 GB/s, 32 MB
-    - L3:hbf: 1,000 GB/s, 512.0 GB
-    - L3:lpddr: 500 GB/s, 64.0 GB
-- 互联: FC × 4 设备，25 GB/s/向 × 12 链路
+    - L3:hbf: 600 GB/s, 512.0 GB
+    - L3:lpddr: 250 GB/s, 64.0 GB
+- 互联: FC × 2 设备，4 GB/s/向 × 16 链路
 - 本阶段屏蔽（hw_model 开关，config 完整保留）: L2, L3 cache (with_cache)
 
 - 参数: 总 321.2B / 激活 18.19B
-- 显存需求（每卡私有 L3；权重→HBF，激活/KV→LPDDR）: 权重 328.3 GB÷16 = 每卡 20.52 GB/512 GB + KV 总 1.023 GB（按头 ÷4） → 每卡 0.2559 GB/64 GB → ✅ 装得下
+- 显存需求（每卡私有 L3；权重→HBF，激活/KV→LPDDR）: 权重 328.3 GB÷4 = 每卡 82.06 GB/512 GB + KV 总 1.023 GB（按头 ÷2） → 每卡 0.5117 GB/64 GB → ✅ 装得下
 
 ## 指标
 
 | 指标 | 值 |
 |------|-----|
-| **TTFT** | **1,219 ms** |
-| **TPOT** | **23.48 ms/token** |
-| E2E（首 token+后续） | 1.322e+04 ms |
+| **TTFT** | **2.695e+04 ms** |
+| **TPOT** | **71.65 ms/token** |
+| E2E（首 token+后续） | 6.357e+04 ms |
 
 ### 计时口径
 
@@ -53,119 +53,119 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 
 | op | (M, N, K) | wave | K≥512 | 效率 | 判定 |
 |----|-----------|-----:|:----:|-----:|------|
-| `lm_head` | 32,768 × 38,720.0 × 4,096 | 309,760 | ✓ | 0.75 | **大** |
-| `glm_expert_mlp` | 73,728.0 × 9,216.0 × 4,096 | 165,888 | ✓ | 0.75 | **大** |
-| `glm_mlp` | 32,768 × 3,072.0 × 4,096 | 24,576 | ✓ | 0.75 | **大** |
-| `dsa_o_proj` | 32,768 × 1,024.0 × 16,384 | 8,192 | ✓ | 0.75 | **大** |
-| `kda_qkv_proj` | 32,768 × 6,144.0 × 4,096 | 49,152 | ✓ | 0.75 | **大** |
-| `kda_o_proj` | 32,768 × 1,024.0 × 8,192 | 8,192 | ✓ | 0.75 | **大** |
-| `dsa_kv_b_proj` | 32,768 × 8,192.0 × 512 | 65,536 | ✓ | 0.75 | **大** |
-| `kda_forget_gate` | 32,768 × 2,048.0 × 128 | 16,384 | — | 0.25 | 小 |
-| `kda_gate` | 32,768 × 2,048.0 × 128 | 16,384 | — | 0.25 | 小 |
-| `dsa_q_b_proj` | 32,768 × 4,096.0 × 1,536 | 32,768 | ✓ | 0.75 | **大** |
-| `dsa_indexer` | 32,768 × 1,024.0 × 1,536 | 8,192 | ✓ | 0.75 | **大** |
-| `dsa_q_a_proj` | 32,768 × 384.0 × 4,096 | 3,072 | ✓ | 0.75 | **大** |
-| `dsa_kv_a_proj` | 32,768 × 128.0 × 4,096 | 1,024 | ✓ | 0.75 | **大** |
-| `kda_beta_proj` | 32,768 × 64 × 4,096 | 512 | ✓ | 0.75 | **大** |
-| `glm_router` | 32,768 × 288 × 4,096 | 2,304 | ✓ | 0.75 | **大** |
+| `lm_head` | 32,768 × 77,440.0 × 4,096 | 619,520 | ✓ | 0.75 | **大** |
+| `glm_expert_mlp` | 147,456.0 × 18,432.0 × 4,096 | 663,552 | ✓ | 0.75 | **大** |
+| `glm_mlp` | 32,768 × 6,144.0 × 4,096 | 49,152 | ✓ | 0.75 | **大** |
+| `kda_qkv_proj` | 32,768 × 12,288.0 × 4,096 | 98,304 | ✓ | 0.75 | **大** |
+| `dsa_o_proj` | 32,768 × 2,048.0 × 16,384 | 16,384 | ✓ | 0.75 | **大** |
+| `kda_o_proj` | 32,768 × 2,048.0 × 8,192 | 16,384 | ✓ | 0.75 | **大** |
+| `dsa_q_b_proj` | 32,768 × 8,192.0 × 1,536 | 65,536 | ✓ | 0.75 | **大** |
+| `dsa_kv_b_proj` | 32,768 × 16,384.0 × 512 | 131,072 | ✓ | 0.75 | **大** |
+| `dsa_indexer` | 32,768 × 2,048.0 × 1,536 | 16,384 | ✓ | 0.75 | **大** |
+| `dsa_q_a_proj` | 32,768 × 768.0 × 4,096 | 6,144 | ✓ | 0.75 | **大** |
+| `kda_forget_gate` | 32,768 × 4,096.0 × 128 | 32,768 | — | 0.25 | 小 |
+| `kda_gate` | 32,768 × 4,096.0 × 128 | 32,768 | — | 0.25 | 小 |
+| `dsa_kv_a_proj` | 32,768 × 256.0 × 4,096 | 2,048 | ✓ | 0.75 | **大** |
 | `vit_merger` | 256 × 4,096 × 4,096 | 256 | ✓ | 0.75 | **大** |
+| `glm_router` | 32,768 × 288 × 4,096 | 2,304 | ✓ | 0.75 | **大** |
+| `kda_beta_proj` | 32,768 × 64 × 4,096 | 512 | ✓ | 0.75 | **大** |
 | `vit_mlp` | 256 × 4,096 × 1,024 | 256 | ✓ | 0.75 | **大** |
-| `vit_attention` | 256 × 3,072 × 1,024 | 192 | ✓ | 0.75 | **大** |
 | `vit_patch_embed` | 1,024 × 1,024 × 588 | 256 | ✓ | 0.75 | **大** |
+| `vit_attention` | 256 × 3,072 × 1,024 | 192 | ✓ | 0.75 | **大** |
 
 
 ## 逐算子分解（prefill，按算子聚合 ×45 层）
 
 | op | time(ms) | 占比 | 通道 | 供数级 | 读 | 写 | bound |
 |----|---------:|-----:|------|--------|----:|----:|-------|
-| all2all | 217.577 | 17.9% | — | LPDDR↔链路 | 3.46e+10 | 0 | comm |
-| glm_expert_mlp | 215.122 | 17.7% | tensor | HBF+LPDDR | 1.57e+11 | 2.6e+10 | compute |
-| kda_conv1d | 109.522 | 9.0% | tensor | LPDDR | 5.48e+10 | 0 | memory |
-| kda_o_norm | 109.522 | 9.0% | tensor | LPDDR | 5.48e+10 | 0 | memory |
-| kda_qkv_proj | 75.598 | 6.2% | tensor | LPDDR | 9.98e+09 | 1.37e+10 | compute |
-| hc_post_attn | 49.392 | 4.1% | **vector** | LPDDR | 1.23e+10 | 1.23e+10 | memory |
-| hc_post_ffn | 49.392 | 4.1% | **vector** | LPDDR | 1.23e+10 | 1.23e+10 | memory |
-| kda_o_proj | 41.071 | 3.4% | tensor | LPDDR | 1.85e+10 | 2.28e+09 | memory |
-| hc_pre_attn | 30.870 | 2.5% | tensor | LPDDR | 1.24e+10 | 3.09e+09 | memory |
-| hc_pre_ffn | 30.870 | 2.5% | tensor | LPDDR | 1.24e+10 | 3.09e+09 | memory |
-| kda_forget_gate | 27.380 | 2.2% | tensor | LPDDR | 9.14e+09 | 4.56e+09 | memory |
-| kda_gate | 27.380 | 2.2% | tensor | LPDDR | 9.14e+09 | 4.56e+09 | memory |
-| dsa_o_proj | 27.380 | 2.2% | tensor | LPDDR | 1.31e+10 | 8.05e+08 | memory |
-| all_gather | 19.730 | 1.6% | tensor | LPDDR | 9.87e+09 | 0 | memory |
-| reduce_scatter | 19.730 | 1.6% | tensor | LPDDR | 9.87e+09 | 0 | memory |
-| kda_beta_proj | 18.539 | 1.5% | tensor | LPDDR | 9.14e+09 | 1.43e+08 | memory |
-| lm_head | 14.013 | 1.1% | tensor | HBF+LPDDR | 5.86e+08 | 2.54e+09 | compute |
-| dsa_kv_b_proj | 13.690 | 1.1% | tensor | LPDDR | 4.53e+08 | 6.44e+09 | memory |
-| attn_norm | 12.348 | 1.0% | **vector** | LPDDR | 6.17e+09 | 0 | memory |
-| ffn_norm | 12.348 | 1.0% | **vector** | LPDDR | 6.17e+09 | 0 | memory |
-| glm_router | 11.949 | 1.0% | tensor | LPDDR | 5.82e+09 | 2.03e+08 | memory |
-| dsa_sparse_qk | 11.117 | 0.9% | tensor | LPDDR | 1.01e+08 | 0 | compute |
-| dsa_sparse_v | 11.117 | 0.9% | tensor | LPDDR | 0 | 3.22e+09 | compute |
-| kda_core | 10.268 | 0.8% | tensor | LPDDR | 5.7e+08 | 4.56e+09 | memory |
-| glm_mlp | 10.006 | 0.8% | tensor | HBF+LPDDR | 2.64e+09 | 2.01e+08 | compute |
-| dsa_q_b_proj | 8.858 | 0.7% | tensor | LPDDR | 1.28e+09 | 3.22e+09 | memory |
-| dsa_indexer | 8.053 | 0.7% | tensor | LPDDR | 3.24e+09 | 8.05e+08 | memory |
-| dsa_q_a_proj | 7.046 | 0.6% | tensor | LPDDR | 3.24e+09 | 3.02e+08 | memory |
-| dsa_kv_a_proj | 6.644 | 0.5% | tensor | LPDDR | 3.23e+09 | 1.01e+08 | memory |
-| dsa_q_a_norm | 4.832 | 0.4% | tensor | LPDDR | 2.42e+09 | 0 | memory |
-| dsa_sparse_softmax | 3.846 | 0.3% | **vector** | — | 0 | 0 | compute |
-| dsa_kv_a_norm | 1.611 | 0.1% | tensor | LPDDR | 8.05e+08 | 0 | memory |
-| final_norm | 1.074 | 0.1% | **vector** | LPDDR | 5.37e+08 | 0 | memory |
-| embedding | 0.537 | 0.0% | tensor | HBF+LPDDR | 2.68e+08 | 2.68e+08 | memory |
-| vit_merger | 0.168 | 0.0% | tensor | HBF+LPDDR | 1.7e+08 | 2.1e+06 | memory |
-| vit_mlp | 0.025 | 0.0% | tensor | LPDDR | 2.67e+07 | 2.1e+06 | memory |
-| vit_attention | 0.008 | 0.0% | tensor | LPDDR | 1.05e+07 | 1.57e+06 | memory |
-| vit_patch_embed | 0.007 | 0.0% | tensor | LPDDR | 2.41e+06 | 2.1e+06 | memory |
-| kv_write | 0.001 | 0.0% | tensor | LPDDR | 5.24e+05 | 0 | memory |
+| glm_expert_mlp | 13,297.219 | 49.3% | tensor | HBF+LPDDR | 3.13e+11 | 5.19e+10 | compute |
+| kda_qkv_proj | 4,672.924 | 17.3% | tensor | HBF+LPDDR | 1.08e+10 | 2.74e+10 | compute |
+| kda_o_proj | 1,557.641 | 5.8% | tensor | LPDDR | 1.88e+10 | 4.56e+09 | compute |
+| dsa_o_proj | 1,099.512 | 4.1% | tensor | HBF+LPDDR | 1.33e+10 | 1.61e+09 | compute |
+| lm_head | 866.152 | 3.2% | tensor | HBF+LPDDR | 9.03e+08 | 5.08e+09 | compute |
+| dsa_sparse_qk | 687.195 | 2.5% | tensor | LPDDR | 1.01e+08 | 0 | compute |
+| dsa_sparse_v | 687.195 | 2.5% | tensor | LPDDR | 0 | 6.44e+09 | compute |
+| glm_mlp | 618.475 | 2.3% | tensor | HBF+LPDDR | 2.87e+09 | 4.03e+08 | compute |
+| all2all | 569.555 | 2.1% | — | LPDDR↔链路 | 4.62e+10 | 0 | comm |
+| dsa_q_b_proj | 412.317 | 1.5% | tensor | LPDDR | 1.36e+09 | 6.44e+09 | compute |
+| dsa_kv_b_proj | 274.878 | 1.0% | tensor | LPDDR | 5.03e+08 | 1.29e+10 | compute |
+| kda_conv1d | 219.057 | 0.8% | tensor | LPDDR | 5.48e+10 | 0 | memory |
+| kda_o_norm | 219.057 | 0.8% | tensor | LPDDR | 5.48e+10 | 0 | memory |
+| kda_forget_gate | 219.043 | 0.8% | tensor | LPDDR | 9.15e+09 | 9.13e+09 | compute |
+| kda_gate | 219.043 | 0.8% | tensor | LPDDR | 9.15e+09 | 9.13e+09 | compute |
+| hc_post_attn | 197.587 | 0.7% | **vector** | LPDDR | 2.47e+10 | 2.47e+10 | memory |
+| hc_post_ffn | 197.587 | 0.7% | **vector** | LPDDR | 2.47e+10 | 2.47e+10 | memory |
+| dsa_sparse_softmax | 125.829 | 0.5% | **vector** | — | 0 | 0 | compute |
+| hc_pre_attn | 123.499 | 0.5% | tensor | LPDDR | 2.47e+10 | 6.17e+09 | memory |
+| hc_pre_ffn | 123.499 | 0.5% | tensor | LPDDR | 2.47e+10 | 6.17e+09 | memory |
+| dsa_indexer | 113.817 | 0.4% | tensor | LPDDR | 3.27e+09 | 1.61e+09 | compute |
+| dsa_q_a_proj | 103.079 | 0.4% | tensor | LPDDR | 3.26e+09 | 6.04e+08 | compute |
+| glm_router | 69.256 | 0.3% | tensor | LPDDR | 1.16e+10 | 4.06e+08 | compute |
+| attn_norm | 49.411 | 0.2% | **vector** | LPDDR | 1.23e+10 | 0 | memory |
+| ffn_norm | 49.411 | 0.2% | **vector** | LPDDR | 1.23e+10 | 0 | memory |
+| kda_core | 38.803 | 0.1% | tensor | LPDDR | 5.7e+08 | 9.13e+09 | memory |
+| kda_beta_proj | 37.091 | 0.1% | tensor | LPDDR | 9.14e+09 | 1.43e+08 | memory |
+| dsa_kv_a_proj | 34.360 | 0.1% | tensor | LPDDR | 3.23e+09 | 2.01e+08 | compute |
+| all_gather | 26.326 | 0.1% | tensor | LPDDR | 6.58e+09 | 0 | memory |
+| reduce_scatter | 26.326 | 0.1% | tensor | LPDDR | 6.58e+09 | 0 | memory |
+| dsa_q_a_norm | 9.668 | 0.0% | tensor | LPDDR | 2.42e+09 | 0 | memory |
+| dsa_kv_a_norm | 3.226 | 0.0% | tensor | LPDDR | 8.05e+08 | 0 | memory |
+| final_norm | 2.148 | 0.0% | **vector** | LPDDR | 5.37e+08 | 0 | memory |
+| vit_merger | 1.790 | 0.0% | tensor | HBF+LPDDR | 1.7e+08 | 2.1e+06 | compute |
+| embedding | 1.074 | 0.0% | tensor | HBF+LPDDR | 2.68e+08 | 2.68e+08 | memory |
+| vit_mlp | 0.268 | 0.0% | tensor | LPDDR | 2.67e+07 | 2.1e+06 | compute |
+| vit_patch_embed | 0.051 | 0.0% | tensor | LPDDR | 2.41e+06 | 2.1e+06 | compute |
+| vit_attention | 0.050 | 0.0% | tensor | LPDDR | 1.05e+07 | 1.57e+06 | compute |
+| kv_write | 0.002 | 0.0% | tensor | LPDDR | 5.24e+05 | 0 | memory |
 
-瓶颈分布: compute 主导 7 类 / memory 主导 32 类算子
+瓶颈分布: compute 主导 21 类 / memory 主导 18 类算子
 
 
 ## 逐算子分解（decode，按算子聚合 ×45 层）
 
 | op | time(ms) | 占比 | 通道 | 供数级 | 读 | 写 | bound |
 |----|---------:|-----:|------|--------|----:|----:|-------|
-| glm_expert_mlp | 18.396 | 78.4% | tensor | HBF+LPDDR | 1.84e+10 | 6.34e+06 | memory |
-| all2all | 1.204 | 5.1% | — | LPDDR↔链路 | 8.45e+06 | 0 | comm |
-| kda_core | 1.143 | 4.9% | tensor | LPDDR | 5.7e+08 | 1.11e+06 | memory |
-| kda_qkv_proj | 0.856 | 3.6% | tensor | LPDDR | 8.58e+08 | 3.34e+06 | memory |
-| lm_head | 0.317 | 1.4% | tensor | HBF+LPDDR | 3.17e+08 | 6.2e+05 | memory |
-| kda_o_proj | 0.285 | 1.2% | tensor | LPDDR | 2.9e+08 | 5.57e+05 | memory |
-| glm_mlp | 0.226 | 1.0% | tensor | HBF+LPDDR | 2.27e+08 | 4.92e+04 | memory |
-| dsa_sparse_qk | 0.201 | 0.9% | tensor | LPDDR | 1.01e+08 | 0 | memory |
-| dsa_o_proj | 0.201 | 0.9% | tensor | LPDDR | 2.04e+08 | 1.97e+05 | memory |
-| vit_merger | 0.168 | 0.7% | tensor | HBF+LPDDR | 1.7e+08 | 2.1e+06 | memory |
-| dsa_q_b_proj | 0.075 | 0.3% | tensor | LPDDR | 7.58e+07 | 7.86e+05 | memory |
-| glm_router | 0.051 | 0.2% | tensor | LPDDR | 5.21e+07 | 4.95e+04 | memory |
-| dsa_kv_b_proj | 0.050 | 0.2% | tensor | LPDDR | 5.04e+07 | 1.57e+06 | memory |
-| hc_pre_attn | 0.036 | 0.2% | tensor | LPDDR | 3.92e+07 | 7.54e+05 | memory |
-| hc_pre_ffn | 0.036 | 0.2% | tensor | LPDDR | 3.92e+07 | 7.54e+05 | memory |
-| kda_conv1d | 0.027 | 0.1% | tensor | LPDDR | 1.42e+07 | 0 | memory |
-| kda_o_norm | 0.027 | 0.1% | tensor | LPDDR | 1.34e+07 | 0 | memory |
-| vit_mlp | 0.025 | 0.1% | tensor | LPDDR | 2.67e+07 | 2.1e+06 | memory |
-| dsa_indexer | 0.022 | 0.1% | tensor | LPDDR | 2.32e+07 | 1.97e+05 | memory |
-| dsa_q_a_proj | 0.019 | 0.1% | tensor | LPDDR | 1.97e+07 | 7.37e+04 | memory |
-| kda_beta_proj | 0.018 | 0.1% | tensor | LPDDR | 2.01e+07 | 3.48e+04 | memory |
-| kda_forget_gate | 0.013 | 0.1% | tensor | LPDDR | 1.56e+07 | 1.11e+06 | memory |
-| kda_gate | 0.013 | 0.1% | tensor | LPDDR | 1.56e+07 | 1.11e+06 | memory |
-| hc_post_attn | 0.012 | 0.1% | **vector** | LPDDR | 3.01e+06 | 3.01e+06 | memory |
-| hc_post_ffn | 0.012 | 0.1% | **vector** | LPDDR | 3.01e+06 | 3.01e+06 | memory |
-| vit_attention | 0.008 | 0.0% | tensor | LPDDR | 1.05e+07 | 1.57e+06 | memory |
-| vit_patch_embed | 0.007 | 0.0% | tensor | LPDDR | 2.41e+06 | 2.1e+06 | memory |
-| dsa_kv_a_proj | 0.006 | 0.0% | tensor | LPDDR | 7.08e+06 | 2.46e+04 | memory |
-| all_gather | 0.005 | 0.0% | tensor | LPDDR | 2.41e+06 | 0 | memory |
-| reduce_scatter | 0.005 | 0.0% | tensor | LPDDR | 2.41e+06 | 0 | memory |
-| attn_norm | 0.003 | 0.0% | **vector** | LPDDR | 1.51e+06 | 0 | memory |
-| ffn_norm | 0.003 | 0.0% | **vector** | LPDDR | 1.51e+06 | 0 | memory |
-| dsa_sparse_v | 0.003 | 0.0% | tensor | LPDDR | 0 | 7.86e+05 | compute |
-| dsa_q_a_norm | 0.001 | 0.0% | tensor | LPDDR | 5.9e+05 | 0 | memory |
-| kv_write | 0.001 | 0.0% | tensor | LPDDR | 5.24e+05 | 0 | memory |
-| dsa_sparse_softmax | 0.001 | 0.0% | **vector** | — | 0 | 0 | compute |
-| dsa_kv_a_norm | 0.000 | 0.0% | tensor | LPDDR | 1.97e+05 | 0 | memory |
-| final_norm | 0.000 | 0.0% | **vector** | LPDDR | 1.31e+05 | 0 | memory |
-| embedding | 0.000 | 0.0% | tensor | LPDDR | 6.55e+04 | 6.55e+04 | memory |
+| glm_expert_mlp | 59.646 | 83.2% | tensor | HBF+LPDDR | 3.57e+10 | 1.27e+07 | memory |
+| kda_qkv_proj | 2.954 | 4.1% | tensor | HBF+LPDDR | 1.71e+09 | 6.68e+06 | memory |
+| kda_core | 2.304 | 3.2% | tensor | LPDDR | 5.7e+08 | 2.23e+06 | memory |
+| vit_merger | 1.790 | 2.5% | tensor | HBF+LPDDR | 1.7e+08 | 2.1e+06 | compute |
+| lm_head | 1.060 | 1.5% | tensor | HBF+LPDDR | 6.34e+08 | 1.24e+06 | memory |
+| glm_mlp | 0.764 | 1.1% | tensor | HBF+LPDDR | 4.54e+08 | 9.83e+04 | memory |
+| dsa_o_proj | 0.707 | 1.0% | tensor | HBF+LPDDR | 4.06e+08 | 3.93e+05 | memory |
+| dsa_sparse_qk | 0.407 | 0.6% | tensor | LPDDR | 1.01e+08 | 0 | memory |
+| kda_o_proj | 0.380 | 0.5% | tensor | LPDDR | 5.75e+08 | 1.11e+06 | compute |
+| vit_mlp | 0.268 | 0.4% | tensor | LPDDR | 2.67e+07 | 2.1e+06 | compute |
+| dsa_sparse_v | 0.168 | 0.2% | tensor | LPDDR | 0 | 1.57e+06 | compute |
+| all2all | 0.152 | 0.2% | — | LPDDR↔链路 | 1.13e+07 | 0 | comm |
+| dsa_q_b_proj | 0.101 | 0.1% | tensor | LPDDR | 1.51e+08 | 1.57e+06 | compute |
+| dsa_kv_b_proj | 0.067 | 0.1% | tensor | LPDDR | 1.01e+08 | 3.15e+06 | compute |
+| kda_conv1d | 0.067 | 0.1% | tensor | LPDDR | 1.5e+07 | 0 | memory |
+| kda_o_norm | 0.067 | 0.1% | tensor | LPDDR | 1.34e+07 | 0 | memory |
+| hc_post_attn | 0.067 | 0.1% | **vector** | LPDDR | 6.03e+06 | 6.03e+06 | memory |
+| hc_post_ffn | 0.067 | 0.1% | **vector** | LPDDR | 6.03e+06 | 6.03e+06 | memory |
+| kda_forget_gate | 0.053 | 0.1% | tensor | LPDDR | 2.9e+07 | 2.23e+06 | compute |
+| kda_gate | 0.053 | 0.1% | tensor | LPDDR | 2.9e+07 | 2.23e+06 | compute |
+| vit_patch_embed | 0.051 | 0.1% | tensor | LPDDR | 2.41e+06 | 2.1e+06 | compute |
+| glm_router | 0.051 | 0.1% | tensor | LPDDR | 5.35e+07 | 9.91e+04 | compute |
+| vit_attention | 0.050 | 0.1% | tensor | LPDDR | 1.05e+07 | 1.57e+06 | compute |
+| hc_pre_attn | 0.049 | 0.1% | tensor | LPDDR | 4.22e+07 | 1.51e+06 | memory |
+| hc_pre_ffn | 0.049 | 0.1% | tensor | LPDDR | 4.22e+07 | 1.51e+06 | memory |
+| dsa_sparse_softmax | 0.031 | 0.0% | **vector** | — | 0 | 0 | compute |
+| attn_norm | 0.030 | 0.0% | **vector** | LPDDR | 3.01e+06 | 0 | memory |
+| ffn_norm | 0.030 | 0.0% | **vector** | LPDDR | 3.01e+06 | 0 | memory |
+| dsa_indexer | 0.028 | 0.0% | tensor | LPDDR | 4.56e+07 | 3.93e+05 | compute |
+| all_gather | 0.026 | 0.0% | tensor | LPDDR | 1.61e+06 | 0 | memory |
+| reduce_scatter | 0.026 | 0.0% | tensor | LPDDR | 1.61e+06 | 0 | memory |
+| dsa_q_a_proj | 0.025 | 0.0% | tensor | LPDDR | 3.85e+07 | 1.47e+05 | compute |
+| dsa_kv_a_proj | 0.025 | 0.0% | tensor | LPDDR | 1.34e+07 | 4.92e+04 | compute |
+| kda_beta_proj | 0.023 | 0.0% | tensor | LPDDR | 2.01e+07 | 3.48e+04 | memory |
+| dsa_q_a_norm | 0.007 | 0.0% | tensor | LPDDR | 5.9e+05 | 0 | memory |
+| dsa_kv_a_norm | 0.006 | 0.0% | tensor | LPDDR | 1.97e+05 | 0 | memory |
+| kv_write | 0.002 | 0.0% | tensor | LPDDR | 5.24e+05 | 0 | memory |
+| final_norm | 0.001 | 0.0% | **vector** | LPDDR | 1.31e+05 | 0 | memory |
+| embedding | 0.001 | 0.0% | tensor | LPDDR | 6.55e+04 | 6.55e+04 | memory |
 
-瓶颈分布: compute 主导 2 类 / memory 主导 37 类算子
+瓶颈分布: compute 主导 15 类 / memory 主导 24 类算子
 
 ## 数据通路（prefill，按路径去重）
 
@@ -173,10 +173,10 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 
 | 路径 | 计算单元 | 占比 | 瓶颈构成 | 读 | 写 | 算子 |
 |------|---------|-----:|---------|----:|----:|------|
-| L1 → DRAM → 计算 | tensor | 36.5% | 访存受限 83% / 算力受限 17% | 1.66e+11 | 4.33e+10 | dsa_indexer, dsa_kv_a_proj, dsa_kv_b_proj, dsa_o_proj, dsa_q_a_proj 等 18 个 |
-| DRAM → 计算 | tensor | 35.1% | 算力受限 61% / 访存受限 39% | 2.39e+11 | 3.68e+10 | all_gather, dsa_kv_a_norm, dsa_q_a_norm, dsa_sparse_qk, dsa_sparse_v 等 14 个 |
-| DRAM → 计算 | vector | 10.2% | 访存受限 100% | 3.76e+10 | 2.47e+10 | attn_norm, ffn_norm, final_norm, hc_post_attn, hc_post_ffn |
-| L1 → 计算 | vector | 0.3% | 算力受限 100% | 0 | 0 | dsa_sparse_softmax |
+| DRAM → 计算 | tensor | 82.6% | 算力受限 99% / 访存受限 1% | 4.13e+11 | 1.02e+11 | all_gather, dsa_kv_a_norm, dsa_o_proj, dsa_q_a_norm, dsa_sparse_qk 等 16 个 |
+| L1 → DRAM → 计算 | tensor | 13.0% | 算力受限 86% / 访存受限 14% | 1.74e+11 | 5.75e+10 | dsa_indexer, dsa_kv_a_proj, dsa_kv_b_proj, dsa_q_a_proj, dsa_q_b_proj 等 16 个 |
+| DRAM → 计算 | vector | 1.8% | 访存受限 100% | 7.46e+10 | 4.94e+10 | attn_norm, ffn_norm, final_norm, hc_post_attn, hc_post_ffn |
+| L1 → 计算 | vector | 0.5% | 算力受限 100% | 0 | 0 | dsa_sparse_softmax |
 
 ## 启用算子报告（核对用）
 
@@ -219,7 +219,7 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 
 ## 产物
 
-- 硬件架构图：`artifacts/hw/h100_sxm.png`
+- 硬件架构图：`artifacts/hw/genvixion_npu.png`
 - 模型执行图：`artifacts/graph/GLM-5.3-Flash.png`
 - 硬件通路图（prefill）：`artifacts/hwflow/GLM-5.3-Flash_prefill.png`
 - 硬件通路图（decode）：`artifacts/hwflow/GLM-5.3-Flash_decode.png`

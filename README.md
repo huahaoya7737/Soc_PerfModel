@@ -351,15 +351,16 @@ dense FFN 层：走 tp（all_gather → 列/行切 → reduce_scatter，无 a2a�
 带宽/算力守恒）；硬约束只剩容量、整除性、tp/ep ≤ 卡数。
 **dp 等价性已验证**：dp2×tp2×ep2 ≡ tp2×ep2×bs4（逐位一致）。
 
-**实测（tp=4, ep=4，对比旧 allreduce 流程 ep=1）**：
+**实测（genvixion_npu 2 卡，tp=2, ep=2）**：
 
-| 模型 | 旧 TTFT/TPOT | 新 TTFT/TPOT |
-|------|-------------:|-------------:|
-| DeepSeek-V4 | 1683 / 18.0 | **1060 / 17.9** |
-| GLM-5.3-Flash | 1817 / 23.6 | **1219 / 23.5** |
-| Qwen3-8B（dense，ep 自动无效）| 931 / 11.8 | **780 / 10.8** |
+| 模型 | TTFT | TPOT | 驻留/卡 |
+|------|-----:|-----:|-------:|
+| DeepSeek-V4 | 23,678 ms | 50.6 ms | 73.1 GB |
+| GLM-5.3-Flash | 26,950 ms | 71.7 ms | 82.1 GB |
+| GLM-5.3 | 67,600 ms | 174.4 ms | 188.9 GB |
+| Qwen3-8B（dense，ep 无效）| 17,880 ms | 25.8 ms | 8.2 GB |
 
-（收益来自 SP 分片 norm/hc/router ÷4 与专家对数均摊。）
+（32 TFLOPS/卡 → prefill 96% 算力墙；decode 由 HBF 600GB/s 决定。）
 
 ## 模型侧信息怎么获取
 

@@ -1,28 +1,28 @@
 # PerfModel 分析报告
-- 模型: DeepSeek-V4-Flash（MoE） · deepseek 算子族 × 硬件: h100_sxm（4 设备，用 4 = dp1×max(tp4,ep4)）
-- 配置: precision=bf16 bs=8 S=4096 So=512 tp=4 dp=1 ep=4
+- 模型: DeepSeek-V4-Flash（MoE） · deepseek 算子族 × 硬件: genvixion_npu（2 设备，用 2 = dp1×max(tp2,ep2)）
+- 配置: precision=bf16 bs=8 S=4096 So=512 tp=2 dp=1 ep=2
 
 ### 硬件
-- Tensor 峰值: bf16 989 TFLOPS / fp8_e4m3 1,979 TFLOPS / int8 1,979 TFLOPS
+- Tensor 峰值: bf16 32 TFLOPS / fp8_e4m3 128 TFLOPS / int8 128 TFLOPS
 - 效率因子: large_gemm 0.75 / small_gemm 0.25 / attention 0.55 / default 0.60
 - 存储层级（每卡私有，非共享池——跨 NPU 只能走互联）:
-    - L1: 1,000 GB/s, 32 MB
+    - L1: 2,048 GB/s, 32 MB
     - L2: 1,000 GB/s, 32 MB
-    - L3:hbf: 1,000 GB/s, 512.0 GB
-    - L3:lpddr: 500 GB/s, 64.0 GB
-- 互联: FC × 4 设备，25 GB/s/向 × 12 链路
+    - L3:hbf: 600 GB/s, 512.0 GB
+    - L3:lpddr: 250 GB/s, 64.0 GB
+- 互联: FC × 2 设备，4 GB/s/向 × 16 链路
 - 本阶段屏蔽（hw_model 开关，config 完整保留）: L2, L3 cache (with_cache)
 
 - 参数: 总 290.9B / 激活 14.04B
-- 显存需求（每卡私有 L3；权重→HBF，激活/KV→LPDDR）: 权重 292.5 GB÷16 = 每卡 18.28 GB/512 GB + KV 总 0.5004 GB（整份复制（MQA/GQA 头少于 tp）） → 每卡 0.5004 GB/64 GB → ✅ 装得下
+- 显存需求（每卡私有 L3；权重→HBF，激活/KV→LPDDR）: 权重 292.5 GB÷4 = 每卡 73.11 GB/512 GB + KV 总 0.5004 GB（整份复制（MQA/GQA 头少于 tp）） → 每卡 0.5004 GB/64 GB → ✅ 装得下
 
 ## 指标
 
 | 指标 | 值 |
 |------|-----|
-| **TTFT** | **1,060 ms** |
-| **TPOT** | **17.89 ms/token** |
-| E2E（首 token+后续） | 1.02e+04 ms |
+| **TTFT** | **2.368e+04 ms** |
+| **TPOT** | **50.62 ms/token** |
+| E2E（首 token+后续） | 4.954e+04 ms |
 
 ### 计时口径
 
@@ -53,15 +53,15 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 
 | op | (M, N, K) | wave | K≥512 | 效率 | 判定 |
 |----|-----------|-----:|:----:|-----:|------|
-| `lm_head` | 32,768 × 32,320.0 × 4,096 | 258,560 | ✓ | 0.75 | **大** |
-| `o_lora_a` | 32,768 × 2,048.0 × 4,096 | 16,384 | ✓ | 0.75 | **大** |
-| `expert_mlp` | 57,344.0 × 7,168.0 × 4,096 | 100,352 | ✓ | 0.75 | **大** |
-| `q_lora_b` | 32,768 × 8,192.0 × 1,024 | 65,536 | ✓ | 0.75 | **大** |
-| `o_lora_b` | 32,768 × 1,024.0 × 8,192 | 8,192 | ✓ | 0.75 | **大** |
+| `lm_head` | 32,768 × 64,640.0 × 4,096 | 517,120 | ✓ | 0.75 | **大** |
+| `expert_mlp` | 114,688.0 × 14,336.0 × 4,096 | 401,408 | ✓ | 0.75 | **大** |
+| `q_lora_b` | 32,768 × 16,384.0 × 1,024 | 131,072 | ✓ | 0.75 | **大** |
+| `o_lora_a` | 32,768 × 4,096.0 × 4,096 | 32,768 | ✓ | 0.75 | **大** |
+| `o_lora_b` | 32,768 × 2,048.0 × 8,192 | 16,384 | ✓ | 0.75 | **大** |
 | `compressor` | 32,768 × 2,048 × 4,096 | 16,384 | ✓ | 0.75 | **大** |
+| `indexer` | 32,768 × 4,096.0 × 1,024 | 32,768 | ✓ | 0.75 | **大** |
+| `q_lora_a` | 32,768 × 512.0 × 4,096 | 4,096 | ✓ | 0.75 | **大** |
 | `wkv_proj` | 32,768 × 512 × 4,096 | 4,096 | ✓ | 0.75 | **大** |
-| `q_lora_a` | 32,768 × 256.0 × 4,096 | 2,048 | ✓ | 0.75 | **大** |
-| `indexer` | 32,768 × 2,048.0 × 1,024 | 16,384 | ✓ | 0.75 | **大** |
 | `router` | 32,768 × 256 × 4,096 | 2,048 | ✓ | 0.75 | **大** |
 
 
@@ -69,68 +69,68 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 
 | op | time(ms) | 占比 | 通道 | 供数级 | 读 | 写 | bound |
 |----|---------:|-----:|------|--------|----:|----:|-------|
-| o_lora_a | 200.790 | 18.9% | tensor | LPDDR | 9.49e+10 | 5.91e+09 | memory |
-| expert_mlp | 171.208 | 16.2% | tensor | HBF+LPDDR | 1.34e+11 | 2.07e+10 | compute |
-| all2all | 167.272 | 15.8% | — | LPDDR↔链路 | 2.66e+10 | 0 | comm |
-| q_lora_b | 53.150 | 5.0% | tensor | LPDDR | 3.32e+09 | 2.36e+10 | memory |
-| o_lora_b | 53.150 | 5.0% | tensor | LPDDR | 2.4e+10 | 2.95e+09 | memory |
-| sparse_attn_v | 48.573 | 4.6% | tensor | LPDDR | 0 | 2.36e+10 | memory |
-| hc_post_attn | 47.245 | 4.5% | **vector** | LPDDR | 1.18e+10 | 1.18e+10 | memory |
-| hc_post_ffn | 47.245 | 4.5% | **vector** | LPDDR | 1.18e+10 | 1.18e+10 | memory |
-| hc_pre_attn | 29.528 | 2.8% | tensor | LPDDR | 1.18e+10 | 2.95e+09 | memory |
-| hc_pre_ffn | 29.528 | 2.8% | tensor | LPDDR | 1.18e+10 | 2.95e+09 | memory |
-| sparse_attn_qk | 27.415 | 2.6% | tensor | LPDDR | 2.28e+08 | 0 | compute |
-| wkv_proj | 26.575 | 2.5% | tensor | LPDDR | 1.19e+10 | 1.48e+09 | memory |
-| compressor | 26.323 | 2.5% | tensor | LPDDR | 1.14e+10 | 1.81e+08 | compute |
-| q_lora_a | 25.099 | 2.4% | tensor | LPDDR | 1.19e+10 | 7.38e+08 | memory |
-| all_gather | 17.717 | 1.7% | tensor | LPDDR | 8.86e+09 | 0 | memory |
-| reduce_scatter | 17.717 | 1.7% | tensor | LPDDR | 8.86e+09 | 0 | memory |
-| router | 12.180 | 1.1% | tensor | LPDDR | 5.95e+09 | 1.85e+08 | memory |
-| indexer | 11.979 | 1.1% | tensor | LPDDR | 5.69e+09 | 3.52e+08 | memory |
-| attn_norm | 11.811 | 1.1% | **vector** | LPDDR | 5.91e+09 | 0 | memory |
-| ffn_norm | 11.811 | 1.1% | **vector** | LPDDR | 5.91e+09 | 0 | memory |
-| lm_head | 11.696 | 1.1% | tensor | HBF+LPDDR | 5.33e+08 | 2.12e+09 | compute |
-| kv_norm | 5.906 | 0.6% | **vector** | LPDDR | 2.95e+09 | 0 | memory |
-| sparse_attn_softmax | 4.347 | 0.4% | **vector** | — | 0 | 0 | compute |
-| final_norm | 1.074 | 0.1% | **vector** | LPDDR | 5.37e+08 | 0 | memory |
-| embedding | 0.537 | 0.1% | tensor | HBF+LPDDR | 2.68e+08 | 2.68e+08 | memory |
+| expert_mlp | 10,582.799 | 44.7% | tensor | HBF+LPDDR | 2.67e+11 | 4.13e+10 | compute |
+| q_lora_b | 2,015.771 | 8.5% | tensor | LPDDR | 3.69e+09 | 4.72e+10 | compute |
+| o_lora_a | 2,015.771 | 8.5% | tensor | LPDDR | 9.52e+10 | 1.18e+10 | compute |
+| o_lora_b | 2,015.771 | 8.5% | tensor | LPDDR | 2.44e+10 | 5.91e+09 | compute |
+| sparse_attn_qk | 1,694.560 | 7.2% | tensor | LPDDR | 2.28e+08 | 0 | compute |
+| sparse_attn_v | 1,694.560 | 7.2% | tensor | LPDDR | 0 | 4.72e+10 | compute |
+| lm_head | 722.986 | 3.1% | tensor | HBF+LPDDR | 7.98e+08 | 4.24e+09 | compute |
+| compressor | 710.113 | 3.0% | tensor | LPDDR | 1.14e+10 | 1.81e+08 | compute |
+| all2all | 437.104 | 1.8% | — | LPDDR↔链路 | 3.54e+10 | 0 | comm |
+| indexer | 308.164 | 1.3% | tensor | LPDDR | 5.75e+09 | 7.05e+08 | compute |
+| q_lora_a | 251.971 | 1.1% | tensor | LPDDR | 1.19e+10 | 1.48e+09 | compute |
+| wkv_proj | 251.971 | 1.1% | tensor | LPDDR | 1.19e+10 | 1.48e+09 | compute |
+| hc_post_attn | 188.996 | 0.8% | **vector** | LPDDR | 2.36e+10 | 2.36e+10 | memory |
+| hc_post_ffn | 188.996 | 0.8% | **vector** | LPDDR | 2.36e+10 | 2.36e+10 | memory |
+| sparse_attn_softmax | 142.213 | 0.6% | **vector** | — | 0 | 0 | compute |
+| hc_pre_attn | 118.129 | 0.5% | tensor | LPDDR | 2.37e+10 | 5.91e+09 | memory |
+| hc_pre_ffn | 118.129 | 0.5% | tensor | LPDDR | 2.37e+10 | 5.91e+09 | memory |
+| router | 62.993 | 0.3% | tensor | LPDDR | 1.19e+10 | 3.69e+08 | compute |
+| attn_norm | 47.262 | 0.2% | **vector** | LPDDR | 1.18e+10 | 0 | memory |
+| ffn_norm | 47.262 | 0.2% | **vector** | LPDDR | 1.18e+10 | 0 | memory |
+| all_gather | 23.640 | 0.1% | tensor | LPDDR | 5.91e+09 | 0 | memory |
+| reduce_scatter | 23.640 | 0.1% | tensor | LPDDR | 5.91e+09 | 0 | memory |
+| kv_norm | 11.829 | 0.0% | **vector** | LPDDR | 2.95e+09 | 0 | memory |
+| final_norm | 2.148 | 0.0% | **vector** | LPDDR | 5.37e+08 | 0 | memory |
+| embedding | 1.074 | 0.0% | tensor | HBF+LPDDR | 2.68e+08 | 2.68e+08 | memory |
 | kv_write | 0.000 | 0.0% | tensor | LPDDR | 1.64e+04 | 0 | memory |
 
-瓶颈分布: compute 主导 5 类 / memory 主导 21 类算子
+瓶颈分布: compute 主导 13 类 / memory 主导 13 类算子
 
 
 ## 逐算子分解（decode，按算子聚合 ×43 层）
 
 | op | time(ms) | 占比 | 通道 | 供数级 | 读 | 写 | bound |
 |----|---------:|-----:|------|--------|----:|----:|-------|
-| expert_mlp | 14.395 | 80.5% | tensor | HBF+LPDDR | 1.44e+10 | 5.05e+06 | memory |
-| all2all | 1.218 | 6.8% | — | LPDDR↔链路 | 6.49e+06 | 0 | comm |
-| q_lora_b | 0.369 | 2.1% | tensor | LPDDR | 3.7e+08 | 5.77e+06 | memory |
-| o_lora_a | 0.369 | 2.1% | tensor | LPDDR | 3.92e+08 | 1.44e+06 | memory |
-| o_lora_b | 0.369 | 2.1% | tensor | LPDDR | 3.75e+08 | 7.21e+05 | memory |
-| sparse_attn_qk | 0.280 | 1.6% | tensor | LPDDR | 1.4e+08 | 0 | memory |
-| lm_head | 0.265 | 1.5% | tensor | HBF+LPDDR | 2.65e+08 | 5.17e+05 | memory |
-| compressor | 0.260 | 1.5% | tensor | LPDDR | 2.63e+08 | 6.35e+04 | memory |
-| wkv_proj | 0.092 | 0.5% | tensor | LPDDR | 9.52e+07 | 3.6e+05 | memory |
-| indexer | 0.056 | 0.3% | tensor | LPDDR | 5.78e+07 | 8.6e+04 | memory |
-| q_lora_a | 0.046 | 0.3% | tensor | LPDDR | 4.9e+07 | 1.8e+05 | memory |
-| router | 0.046 | 0.3% | tensor | LPDDR | 4.76e+07 | 4.51e+04 | memory |
-| hc_pre_attn | 0.035 | 0.2% | tensor | LPDDR | 3.75e+07 | 7.21e+05 | memory |
-| hc_pre_ffn | 0.035 | 0.2% | tensor | LPDDR | 3.75e+07 | 7.21e+05 | memory |
-| hc_post_attn | 0.012 | 0.1% | **vector** | LPDDR | 2.88e+06 | 2.88e+06 | memory |
-| hc_post_ffn | 0.012 | 0.1% | **vector** | LPDDR | 2.88e+06 | 2.88e+06 | memory |
-| sparse_attn_v | 0.012 | 0.1% | tensor | LPDDR | 0 | 5.77e+06 | memory |
-| all_gather | 0.004 | 0.0% | tensor | LPDDR | 2.16e+06 | 0 | memory |
-| reduce_scatter | 0.004 | 0.0% | tensor | LPDDR | 2.16e+06 | 0 | memory |
-| attn_norm | 0.003 | 0.0% | **vector** | LPDDR | 1.44e+06 | 0 | memory |
-| ffn_norm | 0.003 | 0.0% | **vector** | LPDDR | 1.44e+06 | 0 | memory |
-| kv_norm | 0.001 | 0.0% | **vector** | LPDDR | 7.21e+05 | 0 | memory |
-| sparse_attn_softmax | 0.001 | 0.0% | **vector** | — | 0 | 0 | compute |
-| final_norm | 0.000 | 0.0% | **vector** | LPDDR | 1.31e+05 | 0 | memory |
-| embedding | 0.000 | 0.0% | tensor | LPDDR | 6.55e+04 | 6.55e+04 | memory |
+| expert_mlp | 46.269 | 91.4% | tensor | HBF+LPDDR | 2.77e+10 | 1.01e+07 | memory |
+| lm_head | 0.886 | 1.7% | tensor | HBF+LPDDR | 5.3e+08 | 1.03e+06 | memory |
+| sparse_attn_qk | 0.578 | 1.1% | tensor | LPDDR | 1.4e+08 | 0 | memory |
+| q_lora_b | 0.492 | 1.0% | tensor | LPDDR | 7.39e+08 | 1.15e+07 | compute |
+| o_lora_a | 0.492 | 1.0% | tensor | LPDDR | 7.61e+08 | 2.88e+06 | compute |
+| o_lora_b | 0.492 | 1.0% | tensor | LPDDR | 7.44e+08 | 1.44e+06 | compute |
+| sparse_attn_v | 0.255 | 0.5% | tensor | LPDDR | 0 | 1.15e+07 | compute |
+| q_lora_a | 0.185 | 0.4% | tensor | LPDDR | 9.52e+07 | 3.6e+05 | compute |
+| wkv_proj | 0.185 | 0.4% | tensor | LPDDR | 9.52e+07 | 3.6e+05 | compute |
+| compressor | 0.173 | 0.3% | tensor | LPDDR | 2.63e+08 | 6.35e+04 | compute |
+| all2all | 0.120 | 0.2% | — | LPDDR↔链路 | 8.65e+06 | 0 | comm |
+| indexer | 0.075 | 0.1% | tensor | LPDDR | 1.14e+08 | 1.72e+05 | compute |
+| hc_post_attn | 0.064 | 0.1% | **vector** | LPDDR | 5.77e+06 | 5.77e+06 | memory |
+| hc_post_ffn | 0.064 | 0.1% | **vector** | LPDDR | 5.77e+06 | 5.77e+06 | memory |
+| hc_pre_attn | 0.046 | 0.1% | tensor | LPDDR | 4.04e+07 | 1.44e+06 | memory |
+| hc_pre_ffn | 0.046 | 0.1% | tensor | LPDDR | 4.04e+07 | 1.44e+06 | memory |
+| router | 0.046 | 0.1% | tensor | LPDDR | 4.9e+07 | 9.01e+04 | compute |
+| attn_norm | 0.029 | 0.1% | **vector** | LPDDR | 2.88e+06 | 0 | memory |
+| ffn_norm | 0.029 | 0.1% | **vector** | LPDDR | 2.88e+06 | 0 | memory |
+| all_gather | 0.023 | 0.0% | tensor | LPDDR | 1.44e+06 | 0 | memory |
+| reduce_scatter | 0.023 | 0.0% | tensor | LPDDR | 1.44e+06 | 0 | memory |
+| sparse_attn_softmax | 0.021 | 0.0% | **vector** | — | 0 | 0 | compute |
+| kv_norm | 0.020 | 0.0% | **vector** | LPDDR | 7.21e+05 | 0 | memory |
+| final_norm | 0.001 | 0.0% | **vector** | LPDDR | 1.31e+05 | 0 | memory |
+| embedding | 0.001 | 0.0% | tensor | LPDDR | 6.55e+04 | 6.55e+04 | memory |
 | kv_write | 0.000 | 0.0% | tensor | LPDDR | 1.64e+04 | 0 | memory |
 
-瓶颈分布: compute 主导 1 类 / memory 主导 25 类算子
+瓶颈分布: compute 主导 10 类 / memory 主导 16 类算子
 
 ## 数据通路（prefill，按路径去重）
 
@@ -138,10 +138,10 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 
 | 路径 | 计算单元 | 占比 | 瓶颈构成 | 读 | 写 | 算子 |
 |------|---------|-----:|---------|----:|----:|------|
-| L1 → DRAM → 计算 | tensor | 44.2% | 访存受限 97% / 算力受限 3% | 1.93e+11 | 4.13e+10 | compressor, hc_pre_attn, hc_pre_ffn, indexer, o_lora_a 等 10 个 |
-| DRAM → 计算 | tensor | 27.8% | 算力受限 79% / 访存受限 21% | 1.53e+11 | 4.67e+10 | all_gather, embedding, expert_mlp, kv_write, lm_head 等 8 个 |
-| DRAM → 计算 | vector | 11.8% | 访存受限 100% | 3.89e+10 | 2.36e+10 | attn_norm, ffn_norm, final_norm, hc_post_attn, hc_post_ffn 等 6 个 |
-| L1 → 计算 | vector | 0.4% | 算力受限 100% | 0 | 0 | sparse_attn_softmax |
+| DRAM → 计算 | tensor | 62.3% | 算力受限 100% | 2.8e+11 | 9.31e+10 | all_gather, embedding, expert_mlp, kv_write, lm_head 等 8 个 |
+| L1 → DRAM → 计算 | tensor | 33.2% | 算力受限 97% / 访存受限 3% | 2.23e+11 | 8.1e+10 | compressor, hc_pre_attn, hc_pre_ffn, indexer, o_lora_a 等 10 个 |
+| DRAM → 计算 | vector | 2.1% | 访存受限 100% | 7.44e+10 | 4.72e+10 | attn_norm, ffn_norm, final_norm, hc_post_attn, hc_post_ffn 等 6 个 |
+| L1 → 计算 | vector | 0.6% | 算力受限 100% | 0 | 0 | sparse_attn_softmax |
 
 ## 启用算子报告（核对用）
 
@@ -175,7 +175,7 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 
 ## 产物
 
-- 硬件架构图：`artifacts/hw/h100_sxm.png`
+- 硬件架构图：`artifacts/hw/genvixion_npu.png`
 - 模型执行图：`artifacts/graph/DeepSeek-V4-Flash.png`
 - 硬件通路图（prefill）：`artifacts/hwflow/DeepSeek-V4-Flash_prefill.png`
 - 硬件通路图（decode）：`artifacts/hwflow/DeepSeek-V4-Flash_decode.png`
