@@ -263,12 +263,11 @@ TTFT = Σ t_op (prefill)      TPOT = Σ t_op (decode, KV 位置取 S + So/2 + 1)
 ```
 
 - **每条道 = 延迟 + 传输**：小流量达不到峰值带宽（latency 兜底）
-- **L1 不流经**：旧口径（L3→L1→计算、收+发 ×2）已废弃——
-  decode 权重直达 HBF 后 TPOT 32.5 → 17.97 ms（×2 过路费消失）
+- **L1 不流经**：旧口径（L3→L1→计算、收+发 ×2）已废弃——权重直达 HBF，无过路费
 - `max` = roofline 上界（计算与搬运完美重叠）；切 `STAGE_TIMING_SERIAL = True`
-  则为串行下界（t_comp + t_mem，prefill +28%）——真值在两者之间
-- 脊点（本机 L1 口径）≈ 算力/带宽 = 742 FLOP/byte：AI 过脊点算力受限，
-  低于则带宽受限（decode 的 AI 整体左移 4096 倍 → 全线带宽墙）
+  则为串行下界（t_comp + t_mem）——真值在两者之间
+- 脊点（L1 口径）≈ 算力/带宽：AI 过脊点算力受限，低于则带宽受限
+  （decode 的 AI 整体左移 seq_len 倍 → 全线带宽墙）
 
 **大/小 GEMM 判定（用户定义）**：`K ≥ 512 且 wave ≥ 3 → 大 GEMM`
 
@@ -308,14 +307,6 @@ weight_storage:
 两个用途：
 1. **HBF 驻留量** = `weight_storage.total_bytes`（不是 总参数 × W）
 2. **逐算子权重流量**按 `components` 的精度缩放（专家 int8 → 字节减半）
-
-实测（tp=4）：
-
-| 模型 | 全 bf16 | **混精度** | 每卡 HBF | TPOT 变化 |
-|------|--------:|-----------:|---------:|----------:|
-| DeepSeek-V4 | 581.7 GB | **292.5 GB** | 73.1 GB | 34.1 → **32.5 ms** |
-| GLM-5.3 | 642.6 GB | **328.3 GB** | 82.1 GB | 82.6 → **42.1 ms** |
-| Qwen3-8B | 16.4 GB | 16.4 GB（无量化）| 4.1 GB | 不变 |
 
 精度名兼容 HF 命名（`F8_E4M3` / `I8` / `BF16`）。
 
@@ -358,16 +349,7 @@ dense FFN 层：走 tp（all_gather → 列/行切 → reduce_scatter，无 a2a�
 带宽/算力守恒）；硬约束只剩容量、整除性、tp/ep ≤ 卡数。
 **dp 等价性已验证**：dp2×tp2×ep2 ≡ tp2×ep2×bs4（逐位一致）。
 
-**实测（genvixion_npu 2 卡，tp=2, ep=2）**：
 
-| 模型 | TTFT | TPOT | 驻留/卡 |
-|------|-----:|-----:|-------:|
-| DeepSeek-V4 | 23,678 ms | 50.6 ms | 73.1 GB |
-| GLM-5.3-Flash | 26,950 ms | 71.7 ms | 82.1 GB |
-| GLM-5.3 | 67,600 ms | 174.4 ms | 188.9 GB |
-| Qwen3-8B（dense，ep 无效）| 17,880 ms | 25.8 ms | 8.2 GB |
-
-（32 TFLOPS/卡 → prefill 96% 算力墙；decode 由 HBF 600GB/s 决定。）
 
 ## 模型侧信息怎么获取
 
@@ -449,25 +431,24 @@ assert y["num_hidden_layers"] == (r.get("text_config") or r)["num_hidden_layers"
 
 ```yaml
 device:
-  npu_core_count: 16                    # 每 NPU core 参数（2026-11-26 schema）
+  npu_core_count: <核数>                # 每 NPU 核数（聚合倍数 / wave 分母）
   tensor:
-    size: [16, 16, 16]                  # 每核脉动阵列 M×N×K（计算粒度）
-    peak: { bf16: 6.18125e+13 }         # 每核峰值（聚合 = ×16 = 989T）
-    eff:  { large_gemm: 0.75, small_gemm: 0.25, attention: 0.55, default: 0.6 }
+    size: [<m>, <n>, <k>]               # 每核脉动阵列 M×N×K（wave 判定用）
+    peak: { bf16: <每核峰值> }           # 每核峰值（聚合 = ×npu_core_count）
+    eff:  { large_gemm: <..>, small_gemm: <..>, attention: <..>, default: <..> }
   vector:
-    peak: { bf16: 4.1875e+12 }          # 每核（聚合 ×16 = 67T）
+    peak: { bf16: <每核峰值> }           # 每核（聚合 ×npu_core_count）
   memory:
-    L1: { per_core: true, capacity: 2MB, bandwidth: 62.5GB }   # 每核私有
-    L2: { capacity: 32MB, bandwidth: 1TB }                     # config 保留（hw_model 阶段开关屏蔽）
+    L1: { per_core: true, capacity: <..>, bandwidth: <..>, latency: <..> }  # 每核私有
+    L2: { capacity: <..>, bandwidth: <..>, latency: <..> }   # config 保留（阶段开关屏蔽）
     L3:
-      - { type: hbf,   role: weights,      bandwidth: 1TB,   capacity: 512GB, with_cache: false }
-      - { type: lpddr, role: activations,  bandwidth: 500GB, capacity: 64GB,  with_cache: true  }
+      - { type: hbf,   role: weights,     bandwidth: <..>, capacity: <..>, latency: <..> }
+      - { type: lpddr, role: activations, bandwidth: <..>, capacity: <..>, latency: <..> }
 ```
 
-**每核 → 聚合**：tensor/vector 峰值与 L1 容量/带宽按 `npu_core_count` 聚合
-（数值上等价：每核 2MB×16 = 32MB 聚合）。`units`（wave 判定的核数）=
-`npu_core_count`。**本版无 tile 概念**——wave 直接用阵列维度。
-⚠️ L1 每核带宽文档未给，暂按旧设备级 1TB/s ÷16 = 62.5GB/s 推导。
+**每核 → 聚合**：tensor/vector 峰值与 L1 容量/带宽按 `npu_core_count` 聚合。
+`units`（wave 判定的核数）= `npu_core_count`。**本版无 tile 概念**——
+wave 直接用阵列维度。
 
 要点：
 - **L3 放置的设计原则**（`role` 字段规定）：
@@ -475,12 +456,7 @@ device:
   需要下探 L3 时按数据构成分流到两个介质（并行、互不抢占带宽）：
 
   **KV cache 是 LPDDR 的持久驻留**（区别于读流量）：`bytes_kv_cache` 记录每层
-  cache 大小（峰值 = S+So 全部位置），`kv_peak = 逐层之和`。实测（bs=8, S=4096）：
-  DeepSeek-V4 0.50 GB（稀疏压缩生效）/ GLM 1.02 GB（MLA 潜向量）/ Qwen3 5.44 GB（稠密 GQA）。
-  ```
-  expert_mlp:  权重 352MB → HBF(1TB/s)   激活 134MB → LPDDR(500GB/s)
-  attn_norm:   权重 0     → —            激活 67MB  → LPDDR(500GB/s)
-  ```
+  cache 大小（峰值 = S+So 全部位置），`kv_peak = 逐层之和`。
   无 `role` 标注时回退为"装得下且最快"。
 - **存储层级必须同时给 `capacity` 与 `bandwidth`**——只给容量会直接报错
   （`hw_model.py` 不再接受"容量-only"写法）
