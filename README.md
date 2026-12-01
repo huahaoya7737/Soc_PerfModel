@@ -295,9 +295,9 @@ HF 标注的真实存储（`weight_storage`）：
 ```yaml
 weight_storage:
   source: hf-safetensors              # 来源：HF API /api/models/<id> 的 safetensors 标注
-  total_params: 290944616402          # HF 总参数（与推导值误差 -0.03%）
-  total_bytes: 292457159000           # 实际存储（各精度参数 × 字节之和）
-  by_precision: { I8: 283467841536, F8_E4M3: 6023020544, BF16: 1415259264, ... }
+  total_params: <HF 标注总参数>      #（与 estimate_params 推导值误差应 <0.1%）
+  total_bytes: <各精度参数 × 字节之和>
+  by_precision: { I8: <..>, F8_E4M3: <..>, BF16: <..>, ... }
   components:                         # 组件 → 存储精度
     experts: I8                       # 专家（fp4/int8 量化）
     attention: F8_E4M3                # 注意力
