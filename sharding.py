@@ -151,7 +151,9 @@ def shard_op(op, run, params: dict):
             if gemm:
                 gemm = (gemm[0] / dp, gemm[1], gemm[2])
         if gemm:
-            gemm = (gemm[0], max(gemm[1] / tp, 1), max(gemm[2] / tp, 1))
+            # 行并行：输入维（K）÷ tp；输出维 N 保持全量
+            # （每卡算 [M, N] 的部分和，跨卡归约 —— N 不切）
+            gemm = (gemm[0], gemm[1], max(gemm[2] / tp, 1))
         tag.append(f"tp÷{tp}" if tp > 1 else "")
     elif name in HEADS:
         fl /= tp
