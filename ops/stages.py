@@ -35,6 +35,28 @@ STAGE_ORDER: tuple[str, ...] = (
     "comm",      # 通信（跨设备，与计算并行）
 )
 
+# ---------------------------------------------------------------------------
+# 计算通道分类（唯一来源——hw_model 和 analyzer 都从这里取）
+# ---------------------------------------------------------------------------
+# vector 通道：纯逐元素/归约计算（norm、softmax、激活、残差加）
+# tensor 通道：矩阵乘（GEMM）和含线性投影的混合操作
+VECTOR_OPS: frozenset[str] = frozenset({
+    # 归一化（reduce + 逐元素缩放）——纯逐元素
+    "rmsnorm", "layernorm", "attn_norm", "ffn_norm", "final_norm", "kv_norm",
+    "dsa_q_a_norm", "dsa_kv_a_norm", "kda_o_norm",
+    # 注意力 softmax（逐元素 exp / 归一化）
+    "attn_softmax", "sparse_attn_softmax", "dsa_sparse_softmax",
+    # 激活函数
+    "mlp_act",
+    # 残差加
+    "residual_add",
+    # HC post：post·x + Σ comb·residual，纯逐元素
+    "hc_post_attn", "hc_post_ffn",
+    # 纯存储操作（无计算、带宽受限——时间由搬运主导）
+    "embedding", "kv_write", "kv_read",
+})
+# 注：router / hc_pre 含 F.linear → tensor；attn_qk/v → tensor；embedding → 带宽主导
+
 # 算子 → stage（必须覆盖全部已注册算子）
 STAGE_OF: dict[str, str] = {
     # --- 嵌入 / 输出 ---
@@ -123,7 +145,8 @@ STAGE_OF: dict[str, str] = {
     "moe_permute": "ffn",
 
     # --- 通信 ---
-    "allreduce": "comm",
+    "allreduce_attn": "post",   # attention 后（在 ffn_norm 之前）
+    "allreduce": "comm",        # 层尾
     "all2all": "comm",
     "all_gather": "comm",
     "reduce_scatter": "comm",

@@ -1,7 +1,6 @@
 __pycache__/
 *.pyc
 .DS_Store
-config/
 artifacts/
 TTFT_TPOT.md
 DEEPSEEK.md

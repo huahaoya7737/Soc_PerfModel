@@ -90,8 +90,7 @@ def draw(hw, path: str | Path) -> Path:
         f"Vector {fmt_flops(v_pc)}/核 · 阵列 {hw.tensor_size[0]}×{hw.tensor_size[1]}×{hw.tensor_size[2]}",
         f"L1 每核私有 {fmt_cap(l1.per_core_capacity) if l1 else '—'}@{fmt_bw(l1.per_core_bandwidth) if l1 else '—'}"
         f"（聚合 ×{hw.npu_core_count}）· "
-        f"GEMM：K≥{hw.gemm_min_k} 且 wave≥{hw.gemm_min_waves:g}"
-        f"（wave = ceil(M/{hw.tensor_size[0]})×ceil(N/{hw.tensor_size[1]})÷{hw.npu_core_count}）",
+        f"M≥{hw.tensor_size[0]} → tile 搜索·M<{hw.tensor_size[0]} → GEMV",
     ]
     box(3, 82.5, 94, 10.5, "#ede9fe", "每卡规格（4 卡相同）", spec_lines,
         title_size=9.5, body_size=7.2, edge="#7c3aed")

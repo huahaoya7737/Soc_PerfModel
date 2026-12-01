@@ -5,10 +5,12 @@
 
 与旧 LLMCompass schema（chiplet/core/systolic_array，需推导）的差异：
   - 算力：直接读 peak（不再从阵列形状推导）
-  - 效率：按算子类型选 eff 因子（large_gemm/small_gemm/attention/default）
+  - v2：无 eff 因子——效率从 tile 管线涌现
   - 存储：三级（L1/L2/L3），L3 可含多介质（HBF/LPDDR），各有带宽与容量
 
 单向依赖：不 import 算子库（v2 DSE 可自由换硬件）。
+并行布局（AllReduceEP）：通信只发生在层尾 allreduce（tp 组内 ring 归约）；
+其余算子的数据路径全在本卡内（详见 sharding.py）。
 """
 from __future__ import annotations
 
@@ -34,8 +36,10 @@ except ImportError:
 STAGE_TIMING_SERIAL = False   # False = roofline 口径：t_op = max(t_comp, t_mem)
                               # （计算与搬运流水重叠，分段取慢者）
                               # True = 串行口径：搬完再算（t_comp + t_mem）
-STAGE_IGNORE_L2 = True        # 屏蔽 L2：链路 L3 → L1 直达（不进 path/驻留判定）
-STAGE_IGNORE_L3_CACHE = True  # 屏蔽 L3 的 with_cache 语义（不建模缓存命中）
+STAGE_IGNORE_L2 = False       # v2：L2 启用——tile 调度层（block 缓存 + 带宽分配）
+# LPDDR cache 参数（用户规定）
+LPDDR_CACHE_HIT_RATE = 0.8     # 80% 命中率
+LPDDR_CACHE_HIT_LATENCY = 30e-9  # 命中延迟 30ns（on-die cache）
 
 
 # ---------------------------------------------------------------------------
@@ -108,8 +112,7 @@ class HwInfo:
     vector_eff: dict[str, float] = field(default_factory=dict)
     # GEMM wave 量化参数
     units: int = 0                       # 计算单元数（= npu_core_count）
-    gemm_min_k: int = 512
-    gemm_min_waves: float = 3.0
+
     # 每核参数（2026-11-26 schema：tensor/vector/L1 为每 NPU core）
     npu_core_count: int = 1
     tensor_peak_per_core: dict[str, float] = field(default_factory=dict)
@@ -141,14 +144,19 @@ class HwInfo:
         return [m for m in self.levels if m.name.startswith("L3")]
 
     @property
-    def on_chip_bytes(self) -> float:
-        """片上容量（L1 + L2，物理口径）——驻留判断用"""
-        return sum(m.capacity for m in self.levels if m.name in ("L1", "L2"))
+    def lpddr_effective_latency(self) -> float:
+        """LPDDR 的有效延迟（考虑 on-die cache）
 
-    @property
-    def on_chip_bw(self) -> float:
-        """片上带宽（L1 聚合）"""
-        return self.l1.bandwidth if self.l1 else 0.0
+        80% 命中（30ns，on-die cache）+ 20% miss（LPDDR 本征延迟 400ns）
+        有效延迟 = 0.8×30ns + 0.2×400ns = 104ns
+        """
+        lpddr = self.activations_level
+        if lpddr is None:
+            return 0.0
+        miss_latency = lpddr.latency
+        hit_latency = LPDDR_CACHE_HIT_LATENCY
+        hit_rate = LPDDR_CACHE_HIT_RATE
+        return hit_rate * hit_latency + (1 - hit_rate) * miss_latency
 
     @property
     def weights_level(self) -> MemLevel | None:
@@ -187,14 +195,6 @@ class HwInfo:
     @property
     def vector_flops(self) -> float:
         return self.vector_peak.get("bf16", 0.0)
-
-    @property
-    def l2_bytes(self) -> float:
-        return self.on_chip_bytes
-
-    @property
-    def l2_bw(self) -> float:
-        return self.on_chip_bw
 
 
 def load_hardware(path: str | Path) -> HwInfo:
@@ -279,8 +279,7 @@ def load_hardware(path: str | Path) -> HwInfo:
         vector_peak={k: float(v) for k, v in (vector.get("peak") or {}).items()},
         vector_eff=dict(vector.get("eff") or {}),
         units=npu_cores,
-        gemm_min_k=int((tensor.get("gemm_threshold") or {}).get("min_k", 512)),
-        gemm_min_waves=float((tensor.get("gemm_threshold") or {}).get("min_waves", 3)),
+
         npu_core_count=npu_cores,
         tensor_peak_per_core=tensor_peak_pc,
         vector_peak_per_core=vector_peak_pc,
@@ -314,204 +313,11 @@ def precision_scale(hw: HwInfo, precision: str) -> dict[str, float]:
 
 
 # ---------------------------------------------------------------------------
-# GEMM 尺寸相关：wave 量化与大/小 GEMM 判定
-# ---------------------------------------------------------------------------
-def gemm_waves(hw: HwInfo, gemm: tuple[int, int, int]) -> float:
-    """波次 = 总阵列块数 ÷ 核数（用户定义）
-
-    wave = ceil(M / 阵列M维) × ceil(N / 阵列N维) ÷ npu_core_count
-    一个阵列块 = tensor core 一次 pass 的输出（16×16）；
-    16 个核各领一块并行，wave = 轮数。
-    """
-    M, N, _K = gemm
-    if hw.npu_core_count <= 0:
-        return float("inf")
-    am, an = hw.tensor_size[0], hw.tensor_size[1]
-    blocks = math.ceil(M / am) * math.ceil(N / an)
-    return float(math.ceil(blocks / hw.npu_core_count))
-
-
-def gemm_efficiency(hw: HwInfo, gemm: tuple[int, int, int]) -> float:
-    """大/小 GEMM 的效率因子（用户定义）
-
-    界定：K ≥ min_k 且 wave ≥ min_waves → large_gemm
-    - K ≥ 512：累加长度够长，数据复用充分
-    - wave ≥ 3：阵列块够多，流水填得满（tensor core 保持忙碌 ≥3 轮）
-    """
-    M, N, K = gemm
-    large = (K >= hw.gemm_min_k and gemm_waves(hw, gemm) >= hw.gemm_min_waves)
-    key = "large_gemm" if large else "small_gemm"
-    return hw.tensor_eff.get(key, hw.tensor_eff.get("default", 1.0))
+# VECTOR_OPS 统一定义在 ops/stages.py（唯一来源）
+from ops.stages import VECTOR_OPS  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
-# 计算通道：tensor core（矩阵） vs CUDA core（向量）
-# ---------------------------------------------------------------------------
-# 逐元素 / 归约类算子：物理上跑在 CUDA core（向量单元），不用 tensor core
-VECTOR_OPS: frozenset[str] = frozenset({
-    # 归一化（reduce + 逐元素缩放）
-    "rmsnorm", "layernorm", "attn_norm", "ffn_norm", "final_norm", "kv_norm",
-    # 注意力 softmax（逐元素 exp / 归一化）
-    "attn_softmax", "sparse_attn_softmax", "dsa_sparse_softmax",
-    # 激活函数
-    "mlp_act",
-    # HC post：post·x + Σ comb·residual，纯逐元素
-    "hc_post_attn", "hc_post_ffn",
-    # 残差
-    "residual_add",
-})
-
-# 注：attn_qk / attn_v 等是矩阵乘（走 tensor core，用 attention 效率）；
-#     hc_pre 含 F.linear，也走 tensor core；embedding 无 FLOPs（带宽主导）。
-
-
-def compute_channel(hw: "HwInfo", op_name: str,
-                    gemm: tuple[int, int, int] | None,
-                    mat_peak: float, vec_peak: float) -> tuple[str, float, float]:
-    """返回 (通道, 生效算力 FLOPs/s, 效率)
-
-    - 向量算子 → 向量峰值 × 向量效率
-    - GEMM 算子 → 矩阵峰值 × 按 K/wave 判定的大/小 GEMM 效率
-    - 其他（注意力等）→ 矩阵峰值 × 类别效率
-    """
-    if op_name in VECTOR_OPS:
-        eff = hw.vector_eff.get("default", 1.0)
-        return "vector", vec_peak * eff, eff
-    eff = op_efficiency(hw, op_name, gemm)
-    return "tensor", mat_peak * eff, eff
-
-
-# 算子名 → 效率因子类别（对应硬件 eff 表的键）
-_OP_EFF_CLASS: dict[str, str] = {
-    "q_lora_a": "small_gemm", "q_lora_b": "large_gemm",
-    "wkv_proj": "small_gemm", "o_lora_a": "small_gemm", "o_lora_b": "large_gemm",
-    "lm_head": "large_gemm", "embedding": "default",
-    "expert_mlp": "large_gemm", "router": "small_gemm",
-    "attn_qk": "attention", "attn_v": "attention",
-    "sparse_attn_qk": "attention", "sparse_attn_v": "attention",
-    "attn_softmax": "attention", "compressor": "small_gemm", "indexer": "small_gemm",
-    "attn_norm": "default", "post_norm": "default", "ffn_norm": "default",
-    "final_norm": "default", "kv_norm": "default", "mlp_act": "default",
-    "hc_pre_attn": "default", "hc_post_attn": "default",
-    "hc_pre_ffn": "default", "hc_post_ffn": "default",
-}
-
-
-def op_efficiency(hw: HwInfo, op_name: str,
-                  gemm: tuple[int, int, int] | None = None) -> float:
-    """该算子的达成效率
-
-    - GEMM 算子（给了 gemm 形状）→ 按 K 与 wave 判定大/小 GEMM
-    - 非 GEMM 算子 → 按类别查 eff 表（attention / default）
-    """
-    if gemm is not None:
-        return gemm_efficiency(hw, gemm)
-    cls = _OP_EFF_CLASS.get(op_name, "default")
-    return hw.tensor_eff.get(cls, hw.tensor_eff.get("default", 1.0))
-
-
-# ---------------------------------------------------------------------------
-# 驻留与带宽（多级存储）
-# ---------------------------------------------------------------------------
-def effective_bw(hw: HwInfo, bytes_needed: float) -> tuple[float, str]:
-    """驻留判断（逐级，不合并）：工作集能装进哪一级，就用那一级的带宽供数。
-
-    判定顺序：L1（片上最近） → L2 → L3 各介质（按容量装得下、取带宽最高）
-
-    返回 (生效带宽, 供数级名)，级名为 "L1" / "L2" / "L3:hbf" / "L3:lpddr" 等。
-    """
-    # ① L1 单独装得下 → 从 L1 供数
-    l1 = hw.l1
-    if l1 and l1.bandwidth > 0 and bytes_needed <= l1.capacity:
-        return l1.bandwidth, "L1"
-
-    # ② L1 装不下但 L1+L2 合计装得下 → 从 L2 供数
-    l2 = hw.l2
-    if l2 and l2.bandwidth > 0 and bytes_needed <= hw.on_chip_bytes:
-        return l2.bandwidth, "L2"
-
-    # ③ 片上装不下 → 逐级下探 L3，取装得下且带宽最高的介质
-    cands = [m for m in hw.l3_levels if bytes_needed <= m.capacity]
-    if cands:
-        best = max(cands, key=lambda m: m.bandwidth)
-        return best.bandwidth, best.name
-
-    # ④ 所有层级都装不下 → 最后一级（容量最大）
-    d = hw.dram
-    return (d.bandwidth, d.name) if d else (0.0, "none")
-
-
-def _role_or_fallback(hw: HwInfo, role: str, part: float) -> MemLevel | None:
-    """按角色取介质；无角色标注或装不下时回退"""
-    lvl = next((m for m in hw.l3_levels if m.role == role), None)
-    if lvl is not None and part <= lvl.capacity and lvl.bandwidth > 0:
-        return lvl
-    if hw.l3_levels:
-        return max(hw.l3_levels, key=lambda m: m.capacity)
-    return None
-
-
-def memory_path(hw: HwInfo, traffic: float, bytes_weights: float = 0.0,
-                elementwise: bool = False) -> list[tuple[str, float, float, float]]:
-    """数据通路，逐道返回 (级名, 带宽, 该道流量, 耗时)
-
-    **口径（2026-11-30）——L1 不再是流经路径，只是【权重的暂存地】**：
-
-    - 权重（静态、可预取）：放得下 L1 → L1 暂存道（预取，1×）；
-      放不下 → HBF → 寄存器直达（不过 L1）
-    - 分片区算子（数据本地性：SP 分片的 norm/hc/router，输入本地产出）：
-      激活/写回 → L1 处理（收发都过 L1，流式）
-    - GEMM/规约类（tensor 通道）激活/写回：LPDDR → 寄存器直达（不流经 L1）
-    - （L2 未屏蔽时可作为权重的更大暂存级；本阶段屏蔽）
-
-    **L3 放置的设计原则**（hardware.yaml 的 role 字段）：
-        模型权重 → HBF（大容量冷存储，流式读）
-        激活 + KV → LPDDR（带 cache 的热数据层）
-
-    耗时口径（流水线）：t_mem = max(各道耗时)。
-
-    旧口径（2026-11-26，已废弃）：L3 → L1 → 计算，L1 收+发 ×2 —— 见 git 历史。
-    """
-    l1, l2 = hw.l1, hw.l2
-    use_l2 = (not STAGE_IGNORE_L2) and l2 is not None and l2.bandwidth > 0
-
-    w_part = min(max(bytes_weights, 0.0), traffic)   # 权重部分（可预取）
-    a_part = traffic - w_part                        # 激活读 + KV + 写回（上游产出）
-    out: list[tuple[str, float, float, float]] = []
-
-    # ---- 权重道：放得下 → 暂存；放不下 → HBF 直达寄存器 ----
-    if w_part > 0:
-        staged = None
-        if l1 is not None and l1.bandwidth > 0 and w_part <= l1.capacity:
-            staged = l1
-        elif use_l2 and w_part <= l2.capacity:
-            staged = l2
-        if staged is not None:
-            out.append((staged.name, staged.bandwidth, w_part,
-                        staged.latency + w_part / staged.bandwidth))
-        else:
-            lvl = _role_or_fallback(hw, "weights", w_part)
-            if lvl is not None and lvl.bandwidth > 0:
-                out.append((lvl.name, lvl.bandwidth, w_part,
-                            lvl.latency + w_part / lvl.bandwidth))
-
-    # ---- 激活/写回道 ----
-    if a_part > 0:
-        if elementwise:
-            # 分片区算子（数据本地，无需其他 core 供数）：在 L1 里处理
-            # —— 收发都过 L1（流式，不作容量驻留判定）
-            if l1 is not None and l1.bandwidth > 0:
-                out.append(("L1", l1.bandwidth, a_part,
-                            l1.latency + a_part / l1.bandwidth))
-        else:
-            # GEMM/规约类：上游产出，LPDDR 直达寄存器（不流经 L1）
-            lvl = _role_or_fallback(hw, "activations", a_part)
-            if lvl is not None and lvl.bandwidth > 0:
-                out.append((lvl.name, lvl.bandwidth, a_part,
-                            lvl.latency + a_part / lvl.bandwidth))
-    return out
-
-
 def storage_breakdown(hw: HwInfo) -> list[tuple[str, float, float]]:
     """返回 [(级名, 带宽 B/s, 容量 B)]，供报告展示"""
     return [(m.name, m.bandwidth if m.bandwidth != float("inf") else 0.0, m.capacity)
@@ -535,20 +341,50 @@ def check_fits(hw: HwInfo, weights_bytes: float, kv_bytes: float = 0.0,
 # AllReduce（沿用 LLMCompass 两阶段公式，参数来自新 schema）
 # ---------------------------------------------------------------------------
 def allreduce_latency(hw: HwInfo, data_bytes: float, n_devices: int) -> float:
-    """AllReduce 两阶段（ring reduce + broadcast）。FC/RING 拓扑。"""
-    if n_devices <= 1:
+    """AllReduce 总时间（兼容接口）：内部调 link_level。"""
+    lv = link_level(hw, n_devices)
+    if lv is None:
         return 0.0
-    N = n_devices
+    return lv.latency + data_bytes / lv.bandwidth
+
+
+def link_level(hw: HwInfo, n_devices: int) -> MemLevel:
+    """allreduce 等效搬运道：t = latency + data / bandwidth
+
+    ring（数据沿环流动，reduce-scatter + all-gather 两阶段）：
+
+        t = 2(N-1) × [link_latency + D / (N × link_bw × link_count)]
+
+        推导：
+          D 分成 N 块（每块 D/N），沿环流动
+          阶段 1 reduce-scatter：N-1 步，每步每设备发 D/N 到下一跳
+          阶段 2 all-gather：     N-1 步，每步每设备发 D/N 到下一跳
+          每步带宽 = link_bw × link_count（全部链路专用到环邻居）
+          总步数 = 2(N-1)
+          每步时间 = link_latency + (D/N) / (link_bw × link_count)
+
+        展开为 t = L + D/W：
+          L = 2(N-1) × link_latency
+          W = N × link_bw × link_count / (2(N-1))
+
+    FC（递归折半/倍增，每对带宽 = 总带宽/(N-1)）：
+
+        t = 2·log2(N) × link_latency + D × 2(N-1)² / (N × link_bw × link_count)
+
+        展开为 t = L + D/W：
+          L = 2·log2(N) × link_latency
+          W = N × link_bw × link_count / (2(N-1)²)
+    """
+    N = max(n_devices, 2)
+    bw_dev = hw.link_bw_per_dir * hw.link_count   # 每设备聚合发送带宽
+
     if hw.topology == "FC":
-        edge_both = hw.link_bw_both * hw.link_count / (N - 1)
-        edge_one = hw.link_bw_per_dir * hw.link_count / (N - 1)
-    else:
-        edge_both = hw.link_bw_both * hw.link_count
-        edge_one = hw.link_bw_per_dir * hw.link_count
-    if edge_both <= 0 or edge_one <= 0:
-        return 0.0
-    data_per_dev = data_bytes / N
-    # 新 schema 无 flit/payload 字段 → 按无包头开销的简化式
-    lat = (hw.link_latency + data_per_dev / edge_both) * (N - 1)
-    lat += data_per_dev / edge_one
-    return lat
+        log2n = max(1, int(math.ceil(math.log2(N))))
+        lat = 2 * log2n * hw.link_latency
+        bw = N * bw_dev / (2 * (N - 1) ** 2) if N > 1 else bw_dev
+    else:  # ring（默认）
+        lat = 2 * (N - 1) * hw.link_latency
+        bw = N * bw_dev / (2 * (N - 1)) if N > 1 else bw_dev
+
+    return MemLevel(name="LINK", bandwidth=bw, capacity=float("inf"),
+                    latency=lat, type="link", role="comm")

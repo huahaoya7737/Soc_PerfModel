@@ -122,6 +122,7 @@ def _ratio(ctx: OpCtx) -> int:
 @op("compressor", family="deepseek", when=lambda c: _ratio(c) != 0, needs=("compress_ratios",),
     doc="KV 压缩：每 ratio 个 token 池化成一个潜向量（wkv+wgate）")
 def _compressor(ctx: OpCtx):
+    """KV 压缩（低秩投影 + 分块量化索引）"""
     r = _ratio(ctx)
     d, hd = ctx.get("hidden_size"), ctx.get("head_dim")
     coff = 2 if r == 4 else 1                # ratio==4 时 overlap 翻倍
@@ -138,6 +139,7 @@ def _compressor(ctx: OpCtx):
 @op("indexer", family="deepseek", when=lambda c: _ratio(c) == 4, needs=("compress_ratios", "attention.index_topk"),
     doc="稀疏索引：学习式打分选 top-k 压缩位置（仅 ratio==4 层）")
 def _indexer(ctx: OpCtx):
+    """稀疏索引（对 KV 位置打分，选 top-K 进入注意力）"""
     r = _ratio(ctx)
     d = ctx.get("hidden_size")
     ql = ctx.get("attention", "q_lora_rank")
@@ -170,6 +172,7 @@ def _sparse_positions(ctx: OpCtx) -> int:
 @op("sparse_attn_qk", family="deepseek", when=lambda c: bool(c.get("attention", "window_size")), needs=("attention.window_size",),
     doc="稀疏注意力 QKᵀ（仅计算滑窗+选中的位置）")
 def _sparse_qk(ctx: OpCtx):
+    """稀疏注意力 QK^T（仅对滑窗 + 选中位置计算）"""
     B, H, hd = ctx.B, ctx.get("num_attention_heads"), ctx.get("head_dim")
     n = _sparse_positions(ctx)
     fl = 2 * B * H * ctx.seq * n * hd
@@ -181,7 +184,8 @@ def _sparse_qk(ctx: OpCtx):
     kv_cache = 2 * B * n_cache * hd * ctx.W   # K+V（MQA 单头）
     return OpShape("sparse_attn_qk", ctx.phase, fl, kv, bytes_kv=kv,
                    bytes_kv_cache=kv_cache,
-                   layer=ctx.layer, note=f"读 {n} / 驻留 {n_cache} 位置")
+                   layer=ctx.layer, note=f"读 {n} / 驻留 {n_cache} 位置",
+                   gemm=(ctx.B * ctx.seq, n, hd))  # per head, flops 缩放覆盖 H
 
 
 @op("sparse_attn_softmax", family="deepseek", when=lambda c: bool(c.get("attention", "window_size")), needs=("attention.window_size",),
@@ -204,6 +208,7 @@ def _sparse_v(ctx: OpCtx):
     # KV 只读一次（QK 阶段已计）
     return OpShape("sparse_attn_v", ctx.phase, fl, 0.0,
                    layer=ctx.layer, note=f"{n} 位置, KV 复用",
+                   gemm=(ctx.B * ctx.seq, hd, n),  # per head, flops 缩放覆盖 H
                    bytes_write=ctx.B * ctx.seq * ctx.get('num_attention_heads') * hd * ctx.W)
 
 

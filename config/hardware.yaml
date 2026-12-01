@@ -1,0 +1,66 @@
+name: genvixion_npu
+device_count: 4
+
+interconnect:
+  data_path: L3                # 设计原则：NPU 互联数据直达 L3（不过 L2）
+  link:
+    name: pcie
+    bandwidth_per_direction_byte: 3.8e+9
+    latency_second: 5e-6
+  link_count_per_device: 16
+  topology: ring
+
+device:
+  npu_core_count: 16
+
+  # --- 矩阵引擎（每核）---
+  tensor:
+    size: [16, 16, 8]            # 每核脉动阵列 M×N×K（wave 判定用）
+    peak:                          
+      bf16: 4e+12
+      fp8_e4m3: 8e+12
+      int8: 8e+12
+    # v2：无 eff 表和 GEMM 阈值——效率从 tile 管线涌现
+
+  # --- 向量单元（每核）---
+  vector:
+    peak:                          # 每核峰值
+      bf16: 256e+9
+    eff:
+      default: 0.7
+
+  # --- 存储层级（全部为【每卡私有】，非共享池）---
+  # L3：每卡独立持有 HBF 512GB + LPDDR 64GB（4 卡合计 4×，但互不共享；
+  #      跨 NPU 数据只能走互联，不能直接读别卡的 L3）
+  memory:
+    L1:
+      per_core: true               # 每核私有
+      capacity: 2MB
+      bandwidth: 128GB             #
+      latency: 10e-9
+    L2:                            # 设备级共享，double buffer（仅 HBF→L2→L1 权重路径）
+      capacity: 32MB
+      bandwidth: 1TB
+      latency: 30e-9
+    L3:
+      # 互联拓扑（用户规定）：
+      #   HBF  ──→ L2 ──→ L1 ──→ 计算   （权重路径：过 L2 cache）
+      #   LPDDR ──────→ L1 ──→ 计算     （激活路径：直达 L1，不过 L2）
+      # L2 只缓存 HBF（权重），LPDDR（激活/KV）不经过 L2
+      # 设计原则：
+      #   模型权重 → HBF（过 L2 cache）
+      #   激活 + KV → LPDDR（直达 L1）
+      - type: hbf
+        role: weights
+        bandwidth: 600GB
+        capacity: 512GB
+        with_cache: false
+        latency: 3000e-9
+      - type: lpddr
+        role: activations
+        bandwidth: 250GB
+        latency: 400e-9
+        capacity: 64GB
+        with_cache: true              # LPDDR 带 on-die cache（用户规定）
+        cache_hit_rate: 0.8           # 80% 命中
+        cache_hit_latency: 30e-9      # 命中延迟 30ns

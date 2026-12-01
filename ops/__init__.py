@@ -14,6 +14,8 @@
     ops  = compile_ops(spec, run, word_bytes)
 """
 from .base import OpCtx, OpShape, all_names, get_op, list_ops, register
+from . import common  # 通用算子（先加载，注册基础算子）
+from . import comm  # 通信算子（独立模块）
 from .stages import STAGE_ORDER, stage_index, stage_of
 from .deps import DAG_IN, DAG_OUT, consumes
 from .compiler import (ModelSpec, RunCfg, compile_ops, estimate_params,

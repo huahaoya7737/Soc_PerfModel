@@ -35,7 +35,7 @@ ops/
 ├── deepseek.py   DeepSeek 族（MLA / 压缩稀疏 / MoE）
 ├── glm.py        GLM 族（KDA 线性注意力 / DSA 稀疏注意力 / 视觉塔）
 ├── stages.py     算子数据流阶段划分（配色/归类，含完整性校验）
-├── deps.py       算子间张量依赖（执行图 DAG 的边，含完整性校验）
+├── deps.py       算子间张量依赖（自动推导版：stages + 子序 + 多输入标记）
 ├── compiler.py   架构编译器（组装逐层算子列表 + 启动校验 + 启用报告）
 └── __init__.py   对外接口
 ```

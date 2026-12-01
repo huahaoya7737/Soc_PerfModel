@@ -31,6 +31,8 @@ class OpShape:
     # GEMM 形状 (M, N, K)：M=token 行数, N=输出宽度, K=累加长度
     # 非 GEMM 算子（norm / softmax / 通信）为 None
     gemm: tuple[int, int, int] | None = None
+    # 权重实际存储字节/参数（FP8=1.0, BF16=2.0）——由 weight_storage 赋值
+    weight_w_bytes: float = 2.0
     # 写回字节（输出张量写回 DRAM）——未包含在 bytes_total 里，需另加
     bytes_write: float = 0.0
     # 该层 KV cache 的【驻留大小】（LPDDR 持久存储，区别于 bytes_kv 的本次读流量）
@@ -51,6 +53,7 @@ class OpCtx:
     tp: int
     layer: int
     phase: str                 # "prefill" | "decode"
+    ep: int = 1                # expert parallel size（从 runtime 传入）
     # 模型参数快照（全量，算子按需取）
     p: dict[str, Any] = field(default_factory=dict)
 
@@ -58,6 +61,15 @@ class OpCtx:
     @property
     def is_prefill(self) -> bool:
         return self.phase == "prefill"
+
+    @property
+    def parallel_mode(self) -> str:
+        """并行通信模式（来自模型 YAML）：
+        - allreduce_ep：层尾 allreduce 归约（GLM-5.3 的方式）
+        - dispatch：a2a 分发/汇合 + SP 分片（DeepSeek 的方式）
+        - 默认 allreduce_ep（未声明时）
+        """
+        return self.p.get("parallel_mode") or "allreduce_ep"
 
     @property
     def seq(self) -> int:

@@ -1,0 +1,11 @@
+# DeepSeek-V4-Flash × h100_sxm（4 设备）· 常规服务口径
+# 并行 tp=4：bs=8 下重扫仍最优（TTFT 1827/TPOT 62.9，vs tp=2 2266/123.5、tp=1 3044/239）
+# 切分约束 V/H/d/E 均 %4 == 0 ✓
+run:
+  precision: bf16              # fp16|bf16|fp8|int8
+  batch_size: 1                # B（单请求长上下文场景）
+  input_seq_len: 300000        # S（→ TTFT，300K 长上下文）
+  output_seq_len: 512          # So（→ KV 增长 / TPOT）
+  tp: 4                        # attention 列并行（4 卡）
+  dp: 1                        # 数据并行（切请求：批量 ÷dp，副本独占卡组）
+  ep: 4                        # MoE 专家并行（与 tp 共卡：max(tp,ep) ≤ 4）

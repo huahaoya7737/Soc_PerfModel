@@ -301,7 +301,8 @@ def _hc_pre_shape(ctx: OpCtx, tag: str) -> OpShape:
     return OpShape(f"hc_pre_{tag}", ctx.phase, 2 * ctx.m * mh * mult * d,
                    w + mult * ctx.m * d * ctx.W, bytes_weights=w,
                    bytes_write=ctx.m * d * ctx.W,
-                   layer=ctx.layer, note=f"HC×{mult} 收拢为 1 份")
+                   layer=ctx.layer, note=f"HC×{mult} 收拢为 1 份",
+                   gemm=(ctx.m, d, mh * mult * d))  # mix 投影 GEMM
 
 
 def _hc_post_shape(ctx: OpCtx, tag: str) -> OpShape:
@@ -347,62 +348,8 @@ def _is_dense_mlp(ctx: OpCtx) -> bool:
     return not bool(ctx.get("moe"))     # 无逐层数组：无 moe 段 = dense 模型
 
 
-@op("allreduce", family="common",
-    doc="（已弃用）旧 TP 流程的层间 allreduce——已被 rs+ag+a2a 流程替代",
-    when=lambda c: False)
-def _allreduce(ctx: OpCtx):
-    d = ctx.get("hidden_size")
-    return OpShape("allreduce", ctx.phase, 0.0, 2 * ctx.m * d * ctx.W,
-                   layer=ctx.layer, note="已由 reduce_scatter + all_gather 替代")
-
-
-@op("all2all", family="common",
-    doc="EP 专家路由 all-to-all（dispatch + combine 两趟）",
-    when=lambda c: (c.get("ep", default=1) or 1) > 1 and not _is_dense_mlp(c),
-    needs=("moe.num_experts_per_tok",))
-def _all2all(ctx: OpCtx):
-    """MoE 层的专家分发/汇合（全量视角的数据体）
-
-    dispatch：M·k 个 token-expert 对各携带 d（激活）发往专家所在卡
-    combine：专家结果（d）送回 token 所在卡 —— 两趟，总流量 2·M·k·d
-    每卡通信量 = 全量 ÷dp ÷tp ×(ep-1)/ep（sharding 层推导：
-    本卡分片 M/dp/tp 的 k 个对 × 远端比例 (ep-1)/ep）
-    """
-    d = ctx.get("hidden_size")
-    k = ctx.get("moe", "num_experts_per_tok")
-    b = 2 * ctx.m * k * d * ctx.W
-    return OpShape("all2all", ctx.phase, 0.0, b,
-                   layer=ctx.layer, note="EP dispatch+combine")
-
-
-@op("all_gather", family="common", doc="SP: 分片→全量（attention 前全拼回）",
-    when=lambda c: c.tp > 1)
-def _all_gather(ctx: OpCtx):
-    """全量视角：被聚合的数据体 M·d。
-    每卡接收 (tp-1)/tp 份 —— 由 sharding 层缩放。"""
-    d = ctx.get("hidden_size")
-    b = ctx.m * d * ctx.W
-    rows = [OpShape("all_gather", ctx.phase, 0.0, b,
-                    layer=ctx.layer, note="attention 前（QKV 列并行需全量）")]
-    if _is_dense_mlp(ctx):
-        rows.append(OpShape("all_gather", ctx.phase, 0.0, b,
-                            layer=ctx.layer, note="dense FFN 前（列并行需全量）"))
-    return rows
-
-
-@op("reduce_scatter", family="common", doc="SP: 归约+分片（attention 后）",
-    when=lambda c: c.tp > 1)
-def _reduce_scatter(ctx: OpCtx):
-    """全量视角：被归约散射的数据体 M·d。
-    每卡发送 (tp-1)/tp 份 —— 由 sharding 层缩放。"""
-    d = ctx.get("hidden_size")
-    b = ctx.m * d * ctx.W
-    rows = [OpShape("reduce_scatter", ctx.phase, 0.0, b,
-                    layer=ctx.layer, note="attention 后（部分和归约+散射成分片）")]
-    if _is_dense_mlp(ctx):
-        rows.append(OpShape("reduce_scatter", ctx.phase, 0.0, b,
-                            layer=ctx.layer, note="dense FFN 后"))
-    return rows
+# 通信算子已移到 ops/comm.py（独立模块）
+from .comm import *  # noqa: F401,F403
 
 
 # ---------------------------------------------------------------------------
@@ -421,8 +368,8 @@ OPS: tuple[str, ...] = (
     "kv_write",
     # Hyper-Connections（每层 4 次：attn/ffn 各 pre+post）
     "hc_pre_attn", "hc_post_attn", "hc_pre_ffn", "hc_post_ffn",
-    # 通信
-    "allreduce", "all2all", "all_gather", "reduce_scatter",
+    # 通信（ops/comm.py 定义，所有族共用）
+    "allreduce_attn", "allreduce", "all2all", "all_gather", "reduce_scatter",
 )
 
 # 「标准注意力族」：标准 MHA/GQA 模型的完整算子集（供 standard 族使用）

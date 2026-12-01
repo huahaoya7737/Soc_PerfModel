@@ -155,6 +155,22 @@ def validate_parallel(run: RunCfg, device_count: int) -> None:
     if run.ep > device_count:
         raise ValueError(f"ep={run.ep} > 设备数 {device_count}：同上，无意义")
 
+    # AllReduceEP 布局约束：tp == ep（合并归约的前提）
+    # 原因：路由专家（EP）和共享专家（TP）的部分和要在同一组卡上相加，
+    #       然后一次 allreduce 归约。如果 tp ≠ ep，部分和在不同组的卡上，
+    #       无法先加再归约 → AllReduceEP 优化不成立。
+    # 如果需要 tp ≠ ep，改 parallel_mode: dispatch（走 a2a 分发模式）。
+    parallel_mode = None
+    if hasattr(run, "parallel_mode"):
+        parallel_mode = run.parallel_mode
+    if parallel_mode == "allreduce_ep" and run.tp != run.ep:
+        raise ValueError(
+            f"AllReduceEP 要求 tp == ep（当前 tp={run.tp}, ep={run.ep}）。\n"
+            f"  原因：路由专家（EP，ep 张卡）和共享专家（TP，tp 张卡）的部分和\n"
+            f"  需要在同一组卡上相加后一次归约。tp ≠ ep 时两组卡不同，\n"
+            f"  无法合并归约。\n"
+            f"  解决：设 ep = tp = {run.tp}，或改 parallel_mode: dispatch")
+
 
 def resource_slowdown(run: RunCfg, device_count: int) -> float:
     """卡时间复用减速因子
@@ -235,7 +251,7 @@ def compile_ops(spec: ModelSpec, run: RunCfg, word_bytes: float) -> list[OpShape
 
     # ★ 启动校验：所有候选算子的必需字段是否齐备（层 0 作代表）
     probe = OpCtx(B=run.B, S=run.S, So=run.So, W=word_bytes,
-                  tp=run.tp, layer=0, phase="prefill", p=params)
+                  tp=run.tp, ep=max(run.ep, 1), layer=0, phase="prefill", p=params)
     _validate_needs(spec, names, params, probe)
 
     out: list[OpShape] = []
@@ -248,7 +264,7 @@ def compile_ops(spec: ModelSpec, run: RunCfg, word_bytes: float) -> list[OpShape
             for opname in per_layer:
                 spec_op = get_op(opname)
                 ctx = OpCtx(B=run.B, S=run.S, So=run.So, W=word_bytes,
-                            tp=run.tp, layer=layer, phase=phase, p=params)
+                            tp=run.tp, ep=max(run.ep, 1), layer=layer, phase=phase, p=params)
                 if not spec_op.is_applicable(ctx):    # ★ when 谓词决定启用
                     skipped.add(opname)
                     continue
@@ -258,7 +274,7 @@ def compile_ops(spec: ModelSpec, run: RunCfg, word_bytes: float) -> list[OpShape
         for opname in globals_:
             spec_op = get_op(opname)
             ctx = OpCtx(B=run.B, S=run.S, So=run.So, W=word_bytes,
-                        tp=run.tp, layer=0, phase=phase, p=params)
+                        tp=run.tp, ep=max(run.ep, 1), layer=0, phase=phase, p=params)
             if not spec_op.is_applicable(ctx):
                 skipped.add(opname)
                 continue
@@ -302,23 +318,39 @@ _PREC_BYTES = {"fp4": 0.5, "i4": 0.5, "int4": 0.5, "f4": 0.5,
                "f32": 4.0, "float32": 4.0, "i32": 4.0,
                "f64": 8.0, "i64": 8.0}
 
-_EXPERT_OPS = {"expert_mlp", "glm_expert_mlp", "router", "glm_router",
-               "shared_expert", "moe_permute"}
-_ATTN_OPS = {"q_proj", "k_proj", "v_proj", "qkv_proj", "o_proj",
-             "q_lora_a", "q_lora_b", "kv_lora_a", "kv_lora_b",
-             "wkv_proj", "o_lora_a", "o_lora_b", "compressor", "indexer",
-             "dsa_q_a_proj", "dsa_q_b_proj", "dsa_kv_a_proj", "dsa_kv_b_proj",
-             "dsa_indexer", "dsa_o_proj",
-             "kda_qkv_proj", "kda_conv1d", "kda_forget_gate", "kda_gate",
-             "kda_o_proj", "kda_core"}
+# 组件分类（对应 modules_to_not_convert 的精度例外）
+# FP8 组件（不在清单）：大 GEMM 权重——存储 1B/参数
+_FP8_OPS = {
+    # 注意力投影（GLM DSA）
+    "dsa_q_a_proj", "dsa_q_b_proj", "dsa_kv_a_proj", "dsa_kv_b_proj",
+    "dsa_o_proj",
+    # MoE / FFN
+    "glm_expert_mlp", "glm_mlp", "expert_mlp", "mlp_up", "mlp_gate_up",
+    "mlp_down", "shared_expert", "moe_permute",
+    # 标准注意力投影（其他模型）
+    "q_proj", "k_proj", "v_proj", "qkv_proj", "o_proj",
+    "q_lora_a", "q_lora_b", "kv_lora_a", "kv_lora_b",
+    "wkv_proj", "o_lora_a", "o_lora_b", "compressor",
+}
+# BF16 组件（在 modules_to_not_convert 清单）——存储 2B/参数
+_BF16_OPS = {
+    # norms（所有层的 RMSNorm）
+    "attn_norm", "ffn_norm", "final_norm", "kv_norm",
+    "rmsnorm", "layernorm",
+    "dsa_q_a_norm", "dsa_kv_a_norm", "kda_o_norm",
+    # router（MoE 门控——路由精度敏感）
+    "glm_router", "router",
+    # indexer（DSA 稀疏索引——选位置精度敏感，仅 full 层有）
+    "dsa_indexer", "indexer",
+    # embedding / lm_head
+    "embedding", "lm_head",
+}
 
 
 def _component_of(op_name: str) -> str:
-    if op_name in _EXPERT_OPS:
-        return "experts"
-    if op_name in _ATTN_OPS:
-        return "attention"
-    return "other"
+    if op_name in _BF16_OPS:
+        return "bf16_modules"
+    return "fp8_modules"
 
 
 def apply_weight_storage(ops: list[OpShape], spec: ModelSpec,
@@ -332,17 +364,21 @@ def apply_weight_storage(ops: list[OpShape], spec: ModelSpec,
     if not ws:
         return
     comp = ws.get("components") or {}
-    scale_cache: dict[str, float] = {}
     for o in ops:
-        cname = _component_of(o.name)
-        key = comp.get(cname, "bf16")
-        if key not in scale_cache:
-            cb = _PREC_BYTES.get(str(key).lower(), runtime_w)
-            scale_cache[key] = cb / runtime_w if runtime_w else 1.0
-        k = scale_cache[key]
-        if k == 1.0 or not o.bytes_weights:
+        # 组件分类 → 存储精度 → weight_w_bytes
+        category = _component_of(o.name)
+        if category == "bf16_modules":
+            # modules_to_not_convert → BF16
+            key = comp.get("norms") or comp.get("router") or comp.get("indexer") \
+                  or comp.get("embedding_lm_head") or "BF16"
+        else:
+            # FP8 组件
+            key = comp.get("attention_proj") or comp.get("expert_mlp") or "F8_E4M3"
+        o.weight_w_bytes = _PREC_BYTES.get(str(key).lower(), runtime_w)
+        if not o.bytes_weights or o.weight_w_bytes == runtime_w:
             continue
-        # 先算激活部分（= 总量 - 原权重），再重组总量，避免浮点还原误差
+        # 重算权重字节（参数量不变，存储字节变）
+        k = o.weight_w_bytes / runtime_w if runtime_w else 1.0
         act = o.bytes_total - o.bytes_weights
         o.bytes_weights = o.bytes_weights * k
         o.bytes_total = o.bytes_weights + act
@@ -433,13 +469,13 @@ def op_report(spec: ModelSpec, run: RunCfg, word_bytes: float) -> dict:
     enabled_pc: dict[str, int] = {}      # 层内算子 → 启用层数
     skipped: set[str] = set()
     probe0 = OpCtx(B=run.B, S=run.S, So=run.So, W=word_bytes,
-                   tp=run.tp, layer=0, phase="prefill", p=params)
+                   tp=run.tp, ep=max(run.ep, 1), layer=0, phase="prefill", p=params)
     for name in per_layer:
         so = get_op(name)
         count = 0
         for layer in range(spec.L):
             ctx = OpCtx(B=run.B, S=run.S, So=run.So, W=word_bytes,
-                        tp=run.tp, layer=layer, phase="prefill", p=params)
+                        tp=run.tp, ep=max(run.ep, 1), layer=layer, phase="prefill", p=params)
             if so.is_applicable(ctx):
                 count += 1
         if count:
