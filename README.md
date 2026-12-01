@@ -4,6 +4,9 @@ SoC 级 LLM 推理性能分析模型：输入「模型规格 + 硬件规格 + �
 用 op 级 roofline 解析式推算（无调度、无 mapping 搜索、无真实 cycle），
 输出 **TTFT / TPOT** 与逐算子瓶颈分解。
 
+**本仓库只含代码**。模型/硬件配置（`config/`）、产物（`artifacts/`）与
+内部测算文档不入库——克隆后需自备三件套（见下）。
+
 ---
 
 ## 用法
@@ -18,7 +21,7 @@ python analyzer.py -m config/model/<模型>.yaml -a config/hardware.yaml \
                    -c config/runtime.yaml --out artifacts
 ```
 
-三个参数分别对应 `config/` 下的三类输入：
+三个参数对应**需要自备**的三类输入（仓库不含，格式见「拓展指南」）：
 
 | 参数 | 位置 | 内容 |
 |------|------|------|
@@ -31,7 +34,7 @@ python analyzer.py -m config/model/<模型>.yaml -a config/hardware.yaml \
 ## 目录结构
 
 ```
-perfmodel/
+perfmodel/                     （仓库内容 = 纯代码 + 溯源存档）
 ├── analyzer.py       主入口（三件套 → TTFT/TPOT + 逐算子分解）
 ├── hw_model.py       硬件派生（峰值/效率/分级存储/延迟/AllReduce/阶段开关）
 ├── sharding.py       并行切分策略层（tp/dp/ep → 单卡视角；独立于算子公式）
@@ -56,15 +59,18 @@ perfmodel/
 │   ├── roofline.py   多介质 Roofline 图（x=AI，点按绑定介质分色）
 │   └── style.py      绘图统一配置（中文字体 / Agg 后端）
 │
-├── config/           全部配置（三件套）
-│   ├── model/        模型规格（每个模型一个 YAML + weight_storage 混精度）
-│   ├── hardware.yaml 硬件规格（每卡私有 L3 + 各级 latency + 互联 data_path）
-│   └── runtime.yaml  运行配置（precision / bs / seqlen / tp dp ep）
-│
-├── TTFT_TPOT.md      方法文档：shape 级 roofline（零数值）
-├── DEEPSEEK.md       算例文档：逐算子代入真实数值（与代码逐项审计一致）
-├── raw/              上游原始 config.json（溯源存档，不参与运行）
-└── artifacts/        产物输出（--out 指定；可缓存）
+└── raw/              上游原始 config.json（溯源存档，不参与运行）
+```
+
+**不入库（本地自备/生成）**：
+
+```
+config/               三件套：model/*.yaml（+weight_storage 混精度）、
+                      hardware.yaml（每卡私有 L3 + latency + data_path）、
+                      runtime.yaml（precision / bs / seqlen / tp dp ep）
+artifacts/            产物（--out 生成，缓存指纹管理）
+TTFT_TPOT.md          方法文档（shape 级 roofline，内部）
+DEEPSEEK.md           算例文档（逐算子实算数值，内部）
 ```
 
 ## 拓展指南：改哪里、找什么
