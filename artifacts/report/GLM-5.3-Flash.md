@@ -20,9 +20,9 @@
 
 | 指标 | 值 |
 |------|-----|
-| **TTFT** | **2.65e+04 ms** |
-| **TPOT** | **71.44 ms/token** |
-| E2E（首 token+后续） | 6.301e+04 ms |
+| **TTFT** | **2.652e+04 ms** |
+| **TPOT** | **71.46 ms/token** |
+| E2E（首 token+后续） | 6.303e+04 ms |
 
 ### 计时口径
 
@@ -55,9 +55,10 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 |----|-----------|-----:|:----:|-----:|------|
 | `lm_head` | 32,768 × 77,440.0 × 4,096 | 619,520 | ✓ | 0.75 | **大** |
 | `glm_expert_mlp` | 147,456.0 × 18,432.0 × 4,096 | 663,552 | ✓ | 0.75 | **大** |
-| `glm_mlp` | 32,768 × 6,144.0 × 4,096 | 49,152 | ✓ | 0.75 | **大** |
+| `mlp_gate_up` | 32,768 × 12,288.0 × 4,096 | 98,304 | ✓ | 0.75 | **大** |
 | `kda_qkv_proj` | 32,768 × 12,288.0 × 4,096 | 98,304 | ✓ | 0.75 | **大** |
 | `dsa_o_proj` | 32,768 × 2,048.0 × 16,384 | 16,384 | ✓ | 0.75 | **大** |
+| `mlp_down` | 32,768 × 4,096 × 6,144.0 | 32,768 | ✓ | 0.75 | **大** |
 | `kda_o_proj` | 32,768 × 2,048.0 × 8,192 | 16,384 | ✓ | 0.75 | **大** |
 | `dsa_q_b_proj` | 32,768 × 8,192.0 × 1,536 | 65,536 | ✓ | 0.75 | **大** |
 | `dsa_kv_b_proj` | 32,768 × 16,384.0 × 512 | 131,072 | ✓ | 0.75 | **大** |
@@ -78,21 +79,22 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 
 | op | time(ms) | 占比 | 通道 | 供数级 | 读 | 写 | bound |
 |----|---------:|-----:|------|--------|----:|----:|-------|
-| glm_expert_mlp | 13,297.219 | 50.2% | tensor | HBF+LPDDR | 3.13e+11 | 5.19e+10 | compute |
+| glm_expert_mlp | 13,297.219 | 50.1% | tensor | HBF+LPDDR | 2.87e+11 | 1.3e+11 | compute |
 | kda_qkv_proj | 4,672.924 | 17.6% | tensor | HBF+LPDDR | 1.08e+10 | 2.74e+10 | compute |
 | kda_o_proj | 1,557.641 | 5.9% | tensor | LPDDR | 1.88e+10 | 4.56e+09 | compute |
 | dsa_o_proj | 1,099.512 | 4.1% | tensor | HBF+LPDDR | 1.33e+10 | 1.61e+09 | compute |
 | lm_head | 866.152 | 3.3% | tensor | HBF+LPDDR | 9.03e+08 | 5.08e+09 | compute |
 | dsa_sparse_qk | 687.195 | 2.6% | tensor | LPDDR | 1.01e+08 | 0 | compute |
 | dsa_sparse_v | 687.195 | 2.6% | tensor | LPDDR | 0 | 6.44e+09 | compute |
-| glm_mlp | 618.475 | 2.3% | tensor | HBF+LPDDR | 2.87e+09 | 4.03e+08 | compute |
 | all2all | 569.555 | 2.1% | — | LPDDR↔链路 | 4.62e+10 | 0 | comm |
+| mlp_gate_up | 412.317 | 1.6% | tensor | HBF+LPDDR | 1.11e+09 | 2.42e+09 | compute |
 | dsa_q_b_proj | 412.317 | 1.6% | tensor | LPDDR | 1.36e+09 | 6.44e+09 | compute |
 | dsa_kv_b_proj | 274.878 | 1.0% | tensor | LPDDR | 5.03e+08 | 1.29e+10 | compute |
 | kda_conv1d | 219.057 | 0.8% | tensor | LPDDR | 5.48e+10 | 0 | memory |
 | kda_o_norm | 219.057 | 0.8% | tensor | LPDDR | 5.48e+10 | 0 | memory |
 | kda_forget_gate | 219.043 | 0.8% | tensor | LPDDR | 9.15e+09 | 9.13e+09 | compute |
 | kda_gate | 219.043 | 0.8% | tensor | LPDDR | 9.15e+09 | 9.13e+09 | compute |
+| mlp_down | 206.158 | 0.8% | tensor | HBF+LPDDR | 1.36e+09 | 8.05e+08 | compute |
 | dsa_sparse_softmax | 125.829 | 0.5% | **vector** | — | 0 | 0 | compute |
 | dsa_indexer | 113.817 | 0.4% | tensor | LPDDR | 3.27e+09 | 1.61e+09 | compute |
 | dsa_q_a_proj | 103.079 | 0.4% | tensor | LPDDR | 3.26e+09 | 6.04e+08 | compute |
@@ -106,6 +108,7 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 | dsa_kv_a_proj | 34.360 | 0.1% | tensor | LPDDR | 3.23e+09 | 2.01e+08 | compute |
 | hc_pre_attn | 30.870 | 0.1% | tensor | L1 | 2.47e+10 | 6.17e+09 | compute |
 | hc_pre_ffn | 30.870 | 0.1% | tensor | L1 | 2.47e+10 | 6.17e+09 | compute |
+| mlp_act | 14.497 | 0.1% | **vector** | LPDDR | 3.62e+09 | 0 | memory |
 | attn_norm | 10.551 | 0.0% | **vector** | L1 | 1.23e+10 | 0 | compute |
 | ffn_norm | 10.551 | 0.0% | **vector** | L1 | 1.23e+10 | 0 | compute |
 | dsa_q_a_norm | 9.668 | 0.0% | tensor | LPDDR | 2.42e+09 | 0 | memory |
@@ -118,23 +121,24 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 | vit_attention | 0.050 | 0.0% | tensor | LPDDR | 1.05e+07 | 1.57e+06 | compute |
 | kv_write | 0.002 | 0.0% | tensor | LPDDR | 5.24e+05 | 0 | memory |
 
-瓶颈分布: compute 主导 27 类 / memory 主导 12 类算子
+瓶颈分布: compute 主导 28 类 / memory 主导 13 类算子
 
 
 ## 逐算子分解（decode，按算子聚合 ×45 层）
 
 | op | time(ms) | 占比 | 通道 | 供数级 | 读 | 写 | bound |
 |----|---------:|-----:|------|--------|----:|----:|-------|
-| glm_expert_mlp | 59.646 | 83.5% | tensor | HBF+LPDDR | 3.57e+10 | 1.27e+07 | memory |
+| glm_expert_mlp | 59.646 | 83.5% | tensor | HBF+LPDDR | 3.57e+10 | 3.17e+07 | memory |
 | kda_qkv_proj | 2.954 | 4.1% | tensor | HBF+LPDDR | 1.71e+09 | 6.68e+06 | memory |
 | kda_core | 2.304 | 3.2% | tensor | LPDDR | 5.7e+08 | 2.23e+06 | memory |
 | vit_merger | 1.790 | 2.5% | tensor | HBF+LPDDR | 1.7e+08 | 2.1e+06 | compute |
 | lm_head | 1.060 | 1.5% | tensor | HBF+LPDDR | 6.34e+08 | 1.24e+06 | memory |
-| glm_mlp | 0.764 | 1.1% | tensor | HBF+LPDDR | 4.54e+08 | 9.83e+04 | memory |
 | dsa_o_proj | 0.707 | 1.0% | tensor | HBF+LPDDR | 4.06e+08 | 3.93e+05 | memory |
+| mlp_gate_up | 0.512 | 0.7% | tensor | HBF+LPDDR | 3.02e+08 | 5.9e+05 | memory |
 | dsa_sparse_qk | 0.407 | 0.6% | tensor | LPDDR | 1.01e+08 | 0 | memory |
 | kda_o_proj | 0.380 | 0.5% | tensor | LPDDR | 5.75e+08 | 1.11e+06 | compute |
 | vit_mlp | 0.268 | 0.4% | tensor | LPDDR | 2.67e+07 | 2.1e+06 | compute |
+| mlp_down | 0.261 | 0.4% | tensor | HBF+LPDDR | 1.51e+08 | 1.97e+05 | memory |
 | dsa_sparse_v | 0.168 | 0.2% | tensor | LPDDR | 0 | 1.57e+06 | compute |
 | all2all | 0.152 | 0.2% | — | LPDDR↔链路 | 1.13e+07 | 0 | comm |
 | dsa_q_b_proj | 0.101 | 0.1% | tensor | LPDDR | 1.51e+08 | 1.57e+06 | compute |
@@ -159,13 +163,14 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 | hc_post_ffn | 0.012 | 0.0% | **vector** | L1 | 6.03e+06 | 6.03e+06 | compute |
 | dsa_q_a_norm | 0.007 | 0.0% | tensor | LPDDR | 5.9e+05 | 0 | memory |
 | dsa_kv_a_norm | 0.006 | 0.0% | tensor | LPDDR | 1.97e+05 | 0 | memory |
+| mlp_act | 0.005 | 0.0% | **vector** | LPDDR | 8.85e+05 | 0 | memory |
 | attn_norm | 0.003 | 0.0% | **vector** | L1 | 3.01e+06 | 0 | compute |
 | ffn_norm | 0.003 | 0.0% | **vector** | L1 | 3.01e+06 | 0 | compute |
 | kv_write | 0.002 | 0.0% | tensor | LPDDR | 5.24e+05 | 0 | memory |
 | final_norm | 0.001 | 0.0% | **vector** | LPDDR | 1.31e+05 | 0 | memory |
 | embedding | 0.001 | 0.0% | tensor | LPDDR | 6.55e+04 | 6.55e+04 | memory |
 
-瓶颈分布: compute 主导 19 类 / memory 主导 20 类算子
+瓶颈分布: compute 主导 19 类 / memory 主导 22 类算子
 
 ## 数据通路（prefill，按路径去重）
 
@@ -173,15 +178,15 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 
 | 路径 | 计算单元 | 占比 | 瓶颈构成 | 读 | 写 | 算子 |
 |------|---------|-----:|---------|----:|----:|------|
-| DRAM → 计算 | tensor | 83.8% | 算力受限 99% / 访存受限 1% | 4e+11 | 1.02e+11 | dsa_kv_a_norm, dsa_o_proj, dsa_q_a_norm, dsa_sparse_qk, dsa_sparse_v 等 14 个 |
+| DRAM → 计算 | tensor | 83.7% | 算力受限 99% / 访存受限 1% | 3.73e+11 | 1.83e+11 | dsa_kv_a_norm, dsa_o_proj, dsa_q_a_norm, dsa_sparse_qk, dsa_sparse_v 等 15 个 |
 | L1 → DRAM → 计算 | tensor | 12.0% | 算力受限 92% / 访存受限 8% | 1.13e+11 | 4.47e+10 | dsa_indexer, dsa_kv_a_proj, dsa_kv_b_proj, dsa_q_a_proj, dsa_q_b_proj 等 13 个 |
 | L1 → 计算 | vector | 0.9% | 算力受限 100% | 7.41e+10 | 4.94e+10 | attn_norm, dsa_sparse_softmax, ffn_norm, hc_post_attn, hc_post_ffn |
 | L1 → 计算 | tensor | 0.5% | 算力受限 100% | 6.11e+10 | 1.28e+10 | glm_router, hc_pre_attn, hc_pre_ffn |
-| DRAM → 计算 | vector | 0.0% | 访存受限 100% | 5.37e+08 | 0 | final_norm |
+| DRAM → 计算 | vector | 0.1% | 访存受限 100% | 4.16e+09 | 0 | final_norm, mlp_act |
 
 ## 启用算子报告（核对用）
 
-- 层内算子 31 种（×45 层，标注为启用层数）
+- 层内算子 33 种（×45 层，标注为启用层数）
     - all2all  ×42
     - all_gather  全部 45 层
     - attn_norm  全部 45 层
@@ -198,7 +203,6 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
     - dsa_sparse_v  ×11
     - ffn_norm  全部 45 层
     - glm_expert_mlp  ×42
-    - glm_mlp  ×3
     - glm_router  ×42
     - hc_post_attn  全部 45 层
     - hc_post_ffn  全部 45 层
@@ -212,9 +216,12 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
     - kda_o_norm  ×34
     - kda_o_proj  ×34
     - kda_qkv_proj  ×34
+    - mlp_act  ×3
+    - mlp_down  ×3
+    - mlp_gate_up  ×3
     - reduce_scatter  全部 45 层
 - 全局算子 8 种: embedding, final_norm, lm_head, kv_write, vit_patch_embed, vit_attention, vit_mlp, vit_merger
-- 跳过（本模型不适用）: allreduce, kv_read, mlp_act, mlp_down, mlp_gate_up, mlp_up, position_embedding
+- 跳过（本模型不适用）: allreduce, kv_read, mlp_up, position_embedding
 
 ---
 

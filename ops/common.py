@@ -57,7 +57,7 @@ def _mlp_up(ctx: OpCtx):
 
 
 @op("mlp_gate_up", family="common", doc="SwiGLU 双投影（gate + up），各 d→ffn",
-    when=lambda c: not c.get("moe"), needs=("intermediate_size",))
+    when=lambda c: _is_dense_mlp(c), needs=("intermediate_size",))
 def _mlp_gate_up(ctx: OpCtx):
     d, ffn = ctx.get("hidden_size"), ctx.get("intermediate_size")
     w = 2 * d * ffn * ctx.W
@@ -65,11 +65,11 @@ def _mlp_gate_up(ctx: OpCtx):
     return OpShape("mlp_gate_up", ctx.phase, fl, w + ctx.m * d * ctx.W,
                    bytes_weights=w, layer=ctx.layer, note="SwiGLU gate+up",
                    gemm=(ctx.m, max(2 * ffn, 1), d),
-                   bytes_write=ctx.m * max(ffn, 1) * ctx.W)
+                   bytes_write=2 * ctx.m * max(ffn, 1) * ctx.W)
 
 
 @op("mlp_down", family="common", doc="降维投影 ffn→d",
-    when=lambda c: not c.get("moe"), needs=("intermediate_size",))
+    when=lambda c: _is_dense_mlp(c), needs=("intermediate_size",))
 def _mlp_down(ctx: OpCtx):
     d, ffn = ctx.get("hidden_size"), ctx.get("intermediate_size")
     w = ffn * d * ctx.W
@@ -80,7 +80,7 @@ def _mlp_down(ctx: OpCtx):
 
 
 @op("mlp_act", family="common", doc="FFN 激活（SiLU/GELU/SwiGLU 的乘）",
-    when=lambda c: not c.get("moe"), needs=("intermediate_size",))
+    when=lambda c: _is_dense_mlp(c), needs=("intermediate_size",))
 def _mlp_act(ctx: OpCtx):
     ffn = ctx.get("intermediate_size")
     return OpShape("mlp_act", ctx.phase, 2 * ctx.m * ffn,

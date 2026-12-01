@@ -365,11 +365,17 @@ def _glm_expert(ctx: OpCtx):
     n_act = k + sh
     n_used = min(E, max(ctx.m * k, k)) + sh
     w = 3 * d * fe * n_used * ctx.W
+    # 参考实现（fused gate_up_proj + 分离 _apply_gate + down）：
+    #   读：输入 M·d（gate_up 一个 GEMM 读一次）+ act 读 2·M·fe + down 读 M·fe
+    #   写：gate_up 输出 2·M·fe + act 输出 M·fe + 最终 M·d
+    #   —— 中间张量 [M,2fe]/[M,fe] 落 LPDDR（分离算子）
+    m = ctx.m
+    act_bytes = (m * d + 3 * m * fe) * ctx.W
     return OpShape("glm_expert_mlp", ctx.phase, 6 * ctx.m * d * fe * n_act,
-                   w + 3 * ctx.m * d * ctx.W, bytes_weights=w, layer=ctx.layer,
+                   w + act_bytes, bytes_weights=w, layer=ctx.layer,
                    note=f"{k} 路由 + {sh} 共享",
                    gemm=(ctx.m, 2 * fe * n_act, d),
-                   bytes_write=ctx.m * d * ctx.W)
+                   bytes_write=(3 * ctx.m * fe + ctx.m * d) * ctx.W)
 
 
 # ===========================================================================
@@ -452,7 +458,9 @@ OPS: tuple[str, ...] = (
     "hc_post_attn",
     # FFN 块：HC pre → 归一化 →（dense 或 MoE）→ HC post（含残差）
     "hc_pre_ffn", "ffn_norm",
-    "glm_mlp", "glm_router", "glm_expert_mlp",
+    # dense 层的 FFN 用 common 的 mlp_gate_up/mlp_act/mlp_down 三件套
+    #（参考 Glm5NextTextMLP：分离 gate/up/act/down，中间张量落盘）
+    "glm_router", "glm_expert_mlp",
     "hc_post_ffn",
 )
 

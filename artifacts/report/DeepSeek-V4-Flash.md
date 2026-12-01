@@ -69,7 +69,7 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 
 | op | time(ms) | 占比 | 通道 | 供数级 | 读 | 写 | bound |
 |----|---------:|-----:|------|--------|----:|----:|-------|
-| expert_mlp | 10,582.799 | 45.5% | tensor | HBF+LPDDR | 2.67e+11 | 4.13e+10 | compute |
+| expert_mlp | 10,582.799 | 45.5% | tensor | HBF+LPDDR | 2.88e+11 | 1.03e+11 | compute |
 | q_lora_b | 2,015.771 | 8.7% | tensor | LPDDR | 3.69e+09 | 4.72e+10 | compute |
 | o_lora_a | 2,015.771 | 8.7% | tensor | LPDDR | 9.52e+10 | 1.18e+10 | compute |
 | o_lora_b | 2,015.771 | 8.7% | tensor | LPDDR | 2.44e+10 | 5.91e+09 | compute |
@@ -103,7 +103,7 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 
 | op | time(ms) | 占比 | 通道 | 供数级 | 读 | 写 | bound |
 |----|---------:|-----:|------|--------|----:|----:|-------|
-| expert_mlp | 46.269 | 91.8% | tensor | HBF+LPDDR | 2.77e+10 | 1.01e+07 | memory |
+| expert_mlp | 46.269 | 91.8% | tensor | HBF+LPDDR | 2.77e+10 | 2.52e+07 | memory |
 | lm_head | 0.886 | 1.8% | tensor | HBF+LPDDR | 5.3e+08 | 1.03e+06 | memory |
 | sparse_attn_qk | 0.578 | 1.1% | tensor | LPDDR | 1.4e+08 | 0 | memory |
 | q_lora_b | 0.492 | 1.0% | tensor | LPDDR | 7.39e+08 | 1.15e+07 | compute |
@@ -138,7 +138,7 @@ TPOT    = Σ t_op   (decode 阶段全部算子, KV 位置取 S + So/2 + 1)
 
 | 路径 | 计算单元 | 占比 | 瓶颈构成 | 读 | 写 | 算子 |
 |------|---------|-----:|---------|----:|----:|------|
-| DRAM → 计算 | tensor | 63.2% | 算力受限 100% | 2.68e+11 | 9.31e+10 | embedding, expert_mlp, kv_write, lm_head, sparse_attn_qk 等 6 个 |
+| DRAM → 计算 | tensor | 63.2% | 算力受限 100% | 2.89e+11 | 1.55e+11 | embedding, expert_mlp, kv_write, lm_head, sparse_attn_qk 等 6 个 |
 | L1 → DRAM → 计算 | tensor | 32.6% | 算力受限 100% | 1.64e+11 | 6.88e+10 | compressor, indexer, o_lora_a, o_lora_b, q_lora_a 等 7 个 |
 | L1 → 计算 | vector | 1.1% | 算力受限 100% | 7.09e+10 | 4.72e+10 | attn_norm, ffn_norm, hc_post_attn, hc_post_ffn, sparse_attn_softmax |
 | L1 → 计算 | tensor | 0.5% | 算力受限 100% | 5.92e+10 | 1.22e+10 | hc_pre_attn, hc_pre_ffn, router |

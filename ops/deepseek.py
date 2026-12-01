@@ -241,11 +241,16 @@ def _expert_mlp(ctx: OpCtx):
     n_act = k + sh                      # 平均落到本卡的激活专家（计算量）
     n_used = min(E, max(ctx.m * k, k)) + sh   # 本卡实际读到的专家数
     w = 3 * d * fe * n_used * ctx.W
+    # 参考实现（分离 w1/w3 + F.silu(gate)*up + w2）——中间张量落 LPDDR：
+    #   读：w1、w3 各读一次输入 2·M·d + act 读 2·M·fe + w2 读 M·fe
+    #   写：gate/up 输出 2·M·fe + act 输出 M·fe + 最终 M·d
+    m = ctx.m
+    act_bytes = (2 * m * d + 3 * m * fe) * ctx.W
     return OpShape("expert_mlp", ctx.phase, 6 * ctx.m * d * fe * n_act,
-                   w + 3 * ctx.m * d * ctx.W, bytes_weights=w, layer=ctx.layer,
+                   w + act_bytes, bytes_weights=w, layer=ctx.layer,
                    note=f"{k} 路由 + {sh} 共享（全量视角，切分见 sharding.py）",
                    gemm=(ctx.m, 2 * fe * n_act, d),
-                   bytes_write=ctx.m * d * ctx.W)
+                   bytes_write=(3 * m * fe + m * d) * ctx.W)
 
 
 @op("shared_expert", family="deepseek", when=lambda c: False,   # 已并入 expert_mlp，不重复计

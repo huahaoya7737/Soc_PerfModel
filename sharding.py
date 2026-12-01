@@ -80,6 +80,11 @@ def is_shard_op(name: str) -> bool:
     return name in _SHARD
 
 
+# 列分片中间量（COL 输出的后续逐元素环节）：全部流量都在被 tp 切的维度上
+# —— fl/act/wr 一律 ÷ tp（如 mlp_act：gate_up 输出 [M, 2ffn/tp] 的激活）
+_MID = ("mlp_act",)
+
+
 def shard_op(op, run, params: dict):
     """把一个全量算子实例切成单卡视角
 
@@ -153,6 +158,7 @@ def shard_op(op, run, params: dict):
     elif name in ROW:
         fl /= tp
         w /= tp
+        act /= tp          # 行并行输入 [M, K/tp]：输入也被切（K = 被切维）
         if dp > 1:
             fl /= dp; act /= dp; wr /= dp
             if gemm:
@@ -162,6 +168,12 @@ def shard_op(op, run, params: dict):
             # （每卡算 [M, N] 的部分和，跨卡归约 —— N 不切）
             gemm = (gemm[0], gemm[1], max(gemm[2] / tp, 1))
         tag.append(f"tp÷{tp}" if tp > 1 else "")
+    elif name in _MID:
+        # 列分片中间量（mlp_act 等）：流量全在被切维度 → 全部 ÷ tp
+        fl /= tp; act /= tp; wr /= tp
+        if dp > 1:
+            fl /= dp; act /= dp; wr /= dp
+        tag.append(f"mid÷{tp}")
     elif name in HEADS:
         fl /= tp
         wr /= tp
