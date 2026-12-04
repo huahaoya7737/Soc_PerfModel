@@ -18,13 +18,23 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from hw_model import (STAGE_TIMING_SERIAL, HwInfo, allreduce_latency,
-                      check_fits, compute_channel, gemm_waves, load_hardware,
+                      check_fits, load_hardware,
                       memory_path, precision_scale, storage_breakdown)
 from ops.compiler import (apply_weight_storage, compile_ops, estimate_params,
                           load_model_spec, load_run, model_weight_bytes,
                           op_report, resource_slowdown, summarize,
                           validate_parallel, validate_splittability)
 from sharding import is_shard_op, shard_all
+
+_tile_cache = None  # v2 tile 搜索缓存
+
+# vector 通道算子（v2：走 vector 峰值，无 eff 因子）
+_VECTOR_OPS = {
+    "attn_norm", "ffn_norm", "final_norm", "kv_norm", "rmsnorm", "layernorm",
+    "dsa_q_a_norm", "dsa_kv_a_norm", "mlp_act", "hc_pre_attn", "hc_post_attn",
+    "hc_pre_ffn", "hc_post_ffn", "dsa_sparse_softmax", "sparse_attn_softmax",
+    "attn_softmax", "glm_router", "router", "kda_o_norm",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -35,47 +45,105 @@ def eval_op(op, hw: HwInfo, mat_flops: float, vec_flops: float,
             comm_group_ep: int | None = None) -> dict:
     """单个算子的 roofline。返回完整行（含 channel / bound / resident / time）。
 
-    - 计算通道（compute_channel）：GEMM 族走 tensor core（按 K/wave 判大/小），
-      norm / softmax / 激活 / 逐元素组合走 vector（CUDA core）
-    - 效率取自 hardware.yaml 的 eff 表；算力峰值按当前精度取
+    - v2 计算通道：GEMM 走 tile 搜索（效率从流水线涌现）；norm/softmax 走
+      vector 峰值（无 eff 因子）；其他走 tensor 峰值（无 eff）
     - 驻留：按通路判定——权重放得下 L1 则暂存 L1；否则 HBF/LPDDR 直达
-    - 通信行（allreduce / all2all）：bytes 不计带宽，走通信延迟公式
+    - 通信行（allreduce）：bytes 不计带宽，走链路 ring 公式 + L3 中转取 max
+      （AllReduceEP 布局——all2all / ag / rs 已弃用，when=False 不会启用）
     """
-    # 通信算子：allreduce（弃用）/ all2all（ep 组）/ all_gather / reduce_scatter（tp 组）
-    # —— 四者都走链路 ring 公式 + L3 中转取 max
-    is_comm = (op.name.startswith("allreduce") or op.name == "all2all"
-               or op.name in ("all_gather", "reduce_scatter"))
+    # 通信算子：allreduce 层尾归约（AllReduceEP 布局，B 口径）
+    # —— 链路 ring 公式 + L3 中转（LPDDR 读出/写回）取 max
+    # ---- 通信算子：LINK 作为搬运道 + 归约计算走 vector（统一 roofline）----
+    is_comm = op.name in ("allreduce", "all2all", "all_gather", "reduce_scatter")
     if is_comm:
-        # ag/rs 跨副本内的 tp 组；all2all 跨 ep 组
+        from hw_model import link_level
+        N = comm_group if comm_group else hw.device_count
         if op.name == "all2all":
-            grp = comm_group_ep if comm_group_ep else hw.device_count
+            N = comm_group_ep if comm_group_ep else hw.device_count
+        link = link_level(hw, N)
+        # path：LINK 搬运 + LPDDR 中转（读出/写回）
+        path = []
+        if link and link.bandwidth > 0:
+            path.append(("LINK", link.bandwidth, op.bytes_total,
+                         link.latency + op.bytes_total / link.bandwidth))
+        l3 = hw.activations_level or hw.dram
+        if l3 and l3.bandwidth > 0:
+            path.append((l3.name, l3.bandwidth, op.bytes_total,
+                         l3.latency + op.bytes_total / l3.bandwidth))
+        # 归约计算（flops > 0 时走 vector）
+        t_compute = 0.0
+        if op.flops > 0:
+            vec_peak = vec_flops * 0.5  # vector × default eff
+            t_compute = op.flops / vec_peak if vec_peak > 0 else 0.0
+        # roofline：max(计算, 各搬运道)
+        t_mem = max((t for _, _, _, t in path), default=0.0)
+        t = (t_compute + t_mem) if STAGE_TIMING_SERIAL else max(t_compute, t_mem)
+        # bound 判定
+        if t_compute > t_mem:
+            bound = "compute"
+        elif path and t_mem > 0:
+            bound = "comm" if path[0][0] == "LINK" else "memory"
         else:
-            grp = comm_group if comm_group else hw.device_count
-        lat = allreduce_latency(hw, op.bytes_total, grp)
-        # 互联走 L3（设计原则 data_path: L3，不过 L2）：
-        # 数据从 L3（激活介质）读出、归约后写回 —— 与链路传输流水重叠，取 max
-        t_l3 = 0.0
-        if hw.link_data_path == "L3":
-            l3 = hw.activations_level or hw.dram
-            if l3 and l3.bandwidth > 0:
-                # 读写各一份激活（≈ bytes_total/2 为全量激活）
-                t_l3 = op.bytes_total / l3.bandwidth
-        t = (lat + t_l3) if STAGE_TIMING_SERIAL else max(lat, t_l3)
-        return _row(op, t_compute=0.0, t_memory=t_l3, bound="comm",
-                    resident=f"{(hw.activations_level.type or 'L3').upper()}↔链路"
-                    if hw.activations_level else "off-chip",
-                    time_s=t, bw=0.0, eff=1.0, channel="—")
+            bound = "comm"
+        return _row(op, t_compute=t_compute, t_memory=t_mem, bound=bound,
+                    resident="LPDDR↔链路",
+                    time_s=t, bw=0.0, eff=1.0,
+                    channel="vector" if op.flops > 0 else "—",
+                    path=path)
 
-    # 计算侧：按算子类型选通道（tensor core / CUDA core）+ 达成效率
-    channel, flops_capacity, eff = compute_channel(
-        hw, op.name, op.gemm, mat_flops, vec_flops)
-    t_compute = op.flops / flops_capacity if op.flops and flops_capacity else 0.0
+    # ---- v2 统一流水线：DRAM → L2 → L1 → 计算单元 ----
+    # 所有算子走同一管线（GEMM 用 search_tiling，vector 用 vector_tile）
+    # 管线给出总时间（含 DRAM→L2 和 L2→L1），不再 max(t_compute, t_memory)
+    if op.gemm and op.flops > 0:
+        global _tile_cache
+        if _tile_cache is None:
+            from tiling import TileCache
+            _tile_cache = TileCache()
+        M_g, N_g, K_g = op.gemm
+        tile_result = _tile_cache.get_or_search(hw, int(M_g), int(N_g), int(K_g),
+                                                word_bytes)
+        if tile_result and tile_result.best:
+            gemm_flops = 2.0 * M_g * N_g * K_g
+            scale = op.flops / gemm_flops if gemm_flops > 0 else 1.0
+            t_pipeline = tile_result.best.total_time * scale
+            channel = "tensor"
+            eff = tile_result.implied_eff
+            bn = tile_result.best.bottleneck
+            # 管线即总时间——不走 max(t_compute, t_memory)
+            bound = "compute" if bn == "compute" else "memory"
+            return _row(op, t_compute=t_pipeline, t_memory=0.0, bound=bound,
+                        resident=f"pipeline[{tile_result.best.M_t},{tile_result.best.N_t},{tile_result.best.K_t}] {bn}",
+                        time_s=t_pipeline, bw=0.0, eff=eff, channel=channel)
+        else:
+            channel = "tensor"
+            flops_capacity = mat_flops
+            eff = 1.0
+            t_compute = op.flops / flops_capacity if op.flops and flops_capacity else 0.0
+    else:
+        channel = "vector" if op.name in _VECTOR_OPS else "tensor"
+        if channel == "vector":
+            from tiling import vector_tile
+            n_elements = max(1, int(op.bytes_total / word_bytes)) if word_bytes > 0 else 1
+            flops_per_elem = op.flops / n_elements if n_elements > 0 else 1.0
+            vt = vector_tile(hw, n_elements, flops_per_elem, word_bytes,
+                             hw.npu_core_count)
+            t_pipeline = vt["total_time"]
+            eff = vt["implied_eff"]
+            bn = vt["bottleneck"]
+            bound = "compute" if bn == "compute" else "memory"
+            return _row(op, t_compute=t_pipeline, t_memory=0.0, bound=bound,
+                        resident=f"vector_pipeline {bn}",
+                        time_s=t_pipeline, bw=0.0, eff=eff, channel=channel)
+        else:
+            flops_capacity = mat_flops
+            eff = 1.0
+            t_compute = op.flops / flops_capacity if op.flops and flops_capacity else 0.0
 
     # 访存侧：总流量 = 读入 + 写回（真实端到端：数据读到片上、算完写回 DRAM）
     traffic = op.bytes_total + op.bytes_write
 
-    # 数据本地性（elementwise）：SP 分片区算子（输入本地产出，无需其他
-    # core 供数）→ 激活走 L1；其余（ag 后全量 / dispatch / LPDDR 驻留）→ L3
+    # 数据本地性（elementwise）：输入由本卡上一环节产出（无需其他 core
+    # 供数）→ 激活走 L1；其余（跨卡依赖 / LPDDR 驻留）→ L3
     path = memory_path(hw, traffic, bytes_weights=op.bytes_weights,
                        elementwise=is_shard_op(op.name))
     # 逐级耗时取最大者（流水线口径：最慢那一级决定）
@@ -173,6 +241,13 @@ def analyze(model_path, hw_path, cfg_path) -> dict:
 
     ttft = sum(r["time_s"] for r in rows if r["phase"] == "prefill")
     tpot = sum(r["time_s"] for r in rows if r["phase"] == "decode")
+
+    # 保存 tile 搜索结果（v2 产物）
+    if _tile_cache is not None and _tile_cache._mem:
+        tile_dir = Path("artifacts/tile")
+        tile_dir.mkdir(parents=True, exist_ok=True)
+        _tile_cache.save(str(tile_dir / f"{spec.name}_tile.json"))
+
     return {
         "model": spec, "run": run, "hw": hw, "summary": summary,
         "ops": ops, "model_path": str(model_path), "hw_path": str(hw_path),
@@ -273,6 +348,33 @@ def print_report(res: dict) -> str:
     ap(f"| **TPOT** | **{_fmt(res['TPOT_s']*1e3, ' ms/token')}** |")
     ap(f"| E2E（首 token+后续） | {_fmt((res['TTFT_s']+ (run.So-1)*res['TPOT_s'])*1e3, ' ms')} |")
     ap("")
+
+    # ---- 三部分开销分解：通信 / 计算 / 访存（互斥，按各行取慢者的归属）----
+    for phase_key, label in (("prefill", "TTFT"), ("decode", "TPOT")):
+        rs = [r for r in res["rows"] if r["phase"] == phase_key]
+        tt = sum(r["time_s"] for r in rs)
+        if not rs or tt <= 0:
+            continue
+        t_comm = sum(r["time_s"] for r in rs if r["bound"] == "comm")
+        # 计算段赢的行（含通信行排除后 max(t_comp, t_mem) = t_comp）
+        t_comp = sum(min(r["time_s"], r["t_compute_s"]) for r in rs
+                     if r["bound"] != "comm")
+        # 访存段赢的行：t_op - t_comp（每行超出计算的部分）
+        t_mem = sum(max(0.0, r["time_s"] - r["t_compute_s"]) for r in rs
+                    if r["bound"] != "comm")
+        ap(f"### {label} 三部分开销")
+        ap("")
+        ap("| 部分 | 耗时 | 占比 | 含义 |")
+        ap("|------|-----:|-----:|------|")
+        ap(f"| **通信** | {_fmt(t_comm*1e3, ' ms')} | {t_comm/tt*100:.1f}% |"
+           f" 跨卡集合原语（层尾 allreduce 等，走互联链路）|")
+        ap(f"| **计算** | {_fmt(t_comp*1e3, ' ms')} | {t_comp/tt*100:.1f}% |"
+           f" NPU core 上的算子（roofline 算力段赢的行）|")
+        ap(f"| **访存** | {_fmt(t_mem*1e3, ' ms')} | {t_mem/tt*100:.1f}% |"
+           f" 权重/激活搬入（roofline 存储段赢的行：HBF/LPDDR/L1）|")
+        ap(f"| 合计 | {_fmt(tt*1e3, ' ms')} | 100% | |")
+        ap("")
+
     ap("### 计时口径")
     ap("")
     mode = "串行（t_comp + t_mem，搬完再算）" if STAGE_TIMING_SERIAL \
@@ -316,15 +418,14 @@ def print_report(res: dict) -> str:
         ap("- K ≥ %d = 数据复用下限；wave ≥ %g = 流水填满（用户定义）"
            % (hw.gemm_min_k, hw.gemm_min_waves))
         ap("")
-        ap("| op | (M, N, K) | wave | K≥%d | 效率 | 判定 |" % hw.gemm_min_k)
-        ap("|----|-----------|-----:|:----:|-----:|------|")
-        eff_large = hw.tensor_eff.get("large_gemm", 1.0)
+        # v2：tile 配置表（替代旧的大/小 GEMM wave 判定）
+        ap("| op | (M, N, K) | L1 tile | 涌现效率 | 瓶颈 |")
+        ap("|----|-----------|---------|---------:|------|")
         for r in sorted(gemm_rows, key=lambda x: -x["time_s"]):
             M, N, K = r["gemm"]
-            w = gemm_waves(hw, r["gemm"])
-            verdict = "**大**" if r["eff"] >= eff_large - 1e-9 else "小"
-            ap(f"| `{r['op']}` | {M:,} × {N:,} × {K:,} | {w:,.0f} | "
-               f"{'✓' if K >= hw.gemm_min_k else '—'} | {r['eff']:.2f} | {verdict} |")
+            res_note = r.get("resident", "")
+            ap(f"| `{r['op']}` | {M:,} × {N:,} × {K:,} | "
+               f"{res_note} | {r['eff']:.2f} | {r['bound']} |")
         ap("")
 
     # 瓶颈分解（按算子聚合 prefill/decode）

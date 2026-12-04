@@ -274,7 +274,8 @@ def _dsa_qk(ctx: OpCtx):
     kv_cache = ctx.B * (ctx.S + ctx.So) * (kl + rd) * ctx.W
     return OpShape("dsa_sparse_qk", ctx.phase, fl, kv, bytes_kv=kv,
                    bytes_kv_cache=kv_cache,
-                   layer=ctx.layer, note=f"读 top-{n} / 驻留全序列潜向量")
+                   layer=ctx.layer, note=f"读 top-{n} / 驻留全序列潜向量",
+                   gemm=(ctx.B * ctx.seq, n, qkhd))  # per head，flops 缩放覆盖 H
 
 
 @op("dsa_sparse_softmax", family="glm", when=lambda c: _is_sparse_layer(c),
@@ -299,6 +300,7 @@ def _dsa_v(ctx: OpCtx):
     # KV 只读一次（QK 阶段已计）
     return OpShape("dsa_sparse_v", ctx.phase, fl, 0.0,
                    layer=ctx.layer, note=f"top-{n}, KV 复用",
+                   gemm=(ctx.B * ctx.seq, vd, n),  # per head，flops 缩放覆盖 H
                    bytes_write=ctx.B * ctx.seq * ctx.get('num_attention_heads') * vd * ctx.W)
 
 

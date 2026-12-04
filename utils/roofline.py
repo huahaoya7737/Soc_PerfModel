@@ -94,25 +94,42 @@ def draw(res: dict, path: str | Path, phase: str = "prefill") -> Path:
     y_lo = nice_bound(min(ys) * 0.6, up=False)
     y_hi = nice_bound(max(max(ys) * 1.25, tensor_peak * 1.02), up=True)
 
-    # ---- 每介质的带宽斜线（同带宽的层级合并一条，标签列名）----
+    # ---- 带宽斜线：从计算的实际 path 输出推导（计算用了什么就画什么）----
+    # 线色 = 该级的点色（LEVEL_COLOR）——线和点同色，视觉一一对应
+    actual_levels: dict[str, float] = {}
+    for r in rows:
+        for n, bw, _lt, _t in r.get("path", []):
+            if bw > 0:
+                actual_levels[n] = bw          # 计算实际经过的级
     by_bw: dict[float, list[str]] = {}
-    for m in hw.levels:
-        if m.bandwidth > 0:
-            by_bw.setdefault(m.bandwidth, []).append(m.name)
+    for n, bw in actual_levels.items():
+        by_bw.setdefault(bw, []).append(n)
     for i, (bw, names) in enumerate(sorted(by_bw.items(), reverse=True)):
-        ls, color = LINE_STYLES[i % len(LINE_STYLES)]
+        # 线色：取该级在 LEVEL_COLOR 中的颜色（与点色一致）
+        color = LEVEL_COLOR.get(names[0], LINE_STYLES[i % len(LINE_STYLES)][1])
+        ls = "--"
         bw_label = f"{bw / 1e12:g} TB/s" if bw >= 1e12 else f"{bw / 1e9:g} GB/s"
         x_end = min(x_hi, y_hi / bw)
         ax.plot([x_lo, x_end], [bw * x_lo, min(y_hi, bw * x_end)],
                 color=color, linestyle=ls, linewidth=1.6,
-                label=f"{'/'.join(names)}  {bw_label}")
+                label=f"{'/'.join(LEVEL_LABEL.get(n, n) for n in names)}  {bw_label}")
 
-    # ---- 计算屋顶 ----
+    # ---- 计算屋顶（tensor 峰值 + 各效率档 + vector 峰值）----
     ax.axhline(tensor_peak, color="#0f172a", linewidth=2.0,
-               label=f"{peak_key} 峰值 {tensor_peak / 1e12:,.0f} TFLOPS")
-    eff_peak = tensor_peak * eff_default
-    ax.axhline(eff_peak, color="#64748b", linewidth=1.2, linestyle="--",
-               label=f"× 效率 {eff_default:g} → {eff_peak / 1e12:,.0f} TFLOPS")
+               label=f"Tensor 峰值 {tensor_peak / 1e12:,.0f} TFLOPS")
+    # tensor 各效率档（含 default——dsa_sparse_qk/v 等算子在 default 线上）
+    for eff_name, eff_val in sorted(hw.tensor_eff.items(), key=lambda kv: -kv[1]):
+        cap = tensor_peak * eff_val
+        ax.axhline(cap, color="#64748b", linewidth=0.8, linestyle="--", alpha=0.6,
+                   label=f"Tensor×{eff_name}({eff_val:g}) {cap / 1e12:.0f}T")
+    # vector 峰值
+    vector_peak = hw.vector_peak.get(peak_key, 0)
+    if vector_peak > 0:
+        ax.axhline(vector_peak, color="#db2777", linewidth=1.6, linestyle="-",
+                   label=f"Vector 峰值 {vector_peak / 1e12:.1f} TFLOPS")
+        ax.axhline(vector_peak * 0.5, color="#db2777", linewidth=0.8,
+                   linestyle=":", alpha=0.7,
+                   label=f"Vector×0.5 {vector_peak * 0.5 / 1e12:.1f}T")
 
     # ---- 散点：按绑定介质分色（计算受限 = 红）----
     for r, (bn, _tr), x, y in zip(rows, bind, xs, ys):
@@ -130,7 +147,12 @@ def draw(res: dict, path: str | Path, phase: str = "prefill") -> Path:
         if r["bound"] == "compute":
             used["计算屋顶（算力受限）"] = COMP_COLOR
         elif bn:
-            used[LEVEL_LABEL.get(bn, bn)] = LEVEL_COLOR.get(bn, "#64748b")
+            label = LEVEL_LABEL.get(bn, bn)
+            color = LEVEL_COLOR.get(bn, "#64748b")
+            used[label] = color
+        else:
+            # 空绑定（path 为空但有 flops）——兜底标注
+            used["其他/无绑定"] = "#64748b"
     handles = [Line2D([0], [0], marker="o", color="none", markerfacecolor=c,
                       markersize=6, label=l) for l, c in used.items()]
     ax.legend(handles=handles, loc="upper left", fontsize=7.4,

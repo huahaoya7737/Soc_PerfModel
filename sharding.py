@@ -5,14 +5,20 @@
 本层按 runtime 的 (tp, dp, ep) 把每个算子实例切成**单卡视角**。
 换并行策略只改这一层，不动算子公式。
 
-规则依据（DeepSeek-V4 参考实现 inference/model.py）：
-  - ColumnParallelLinear：输出维 ÷ tp（q/o 投影、FFN gate_up、词表投影）
-  - RowParallel：输入维 ÷ tp（FFN down 投影）
-  - 注意力头 ÷ tp：Q 头切到各卡；GQA/MQA 的 KV 头少于 tp 时**复制**（不切）
-  - MoE（MoE 类的 assert）：路由专家**按数量均分**（每卡 E/tp 个），
-    **共享专家每卡整份复制**（输出经 allreduce 求和）
-  - 复制不切：router / wkv_proj / compressor / norm / hc / 通信原语
-    （通信原语的字节公式自带 tp 语义，见 ops/common.py）
+并行布局（AllReduceEP，对齐 HuggingFace PR #51478 / vLLM glm4_moe）：
+  - TP（注意力 + dense FFN）：
+    · COL：输出维 ÷ tp（q/kv 投影、gate_up、词表投影）
+    · ROW：输入维 ÷ tp（down 投影，输出全量=部分和）
+    · HEADS：注意力头 ÷ tp；GQA/MQA 的 KV 头少于 tp 时复制（不切）
+  - EP（MoE）：
+    · 路由专家均分 E/ep 个/卡，每卡算全量 token 的对
+    · 共享专家每卡整份复制（全量 M）
+    · 输出为部分和 → 层尾 allreduce 归约
+  - DP（副本）：批量 ÷ dp，权重不缩（副本各持各的）
+  - 通信（AllReduceEP）：
+    · ops 给全量数据体，本层推导每卡通信量
+    · allreduce 每卡量 = 2·M·d·(tp-1)/tp ÷ dp（ring 语义）
+  - 复制不切：norm / hc / router（全量 M，但数据本地 → 激活走 L1）
 
 用法（analyzer）：
     ops   = compile_ops(spec, run, W)               # 全量
@@ -59,25 +65,26 @@ HEADS = frozenset({
     "kda_core", "kda_o_norm",
 })
 
-# MoE 专家：路由专家均分 E/tp，共享专家每卡复制
+# MoE 专家：路由专家均分 E/ep（AllReduceEP），共享专家每卡复制
 EXPERTS = frozenset({
     "expert_mlp", "glm_expert_mlp",
 })
 
-# 通信原语：公式自带 tp 语义，不在此切
+# 通信原语：ops 给全量数据体，此处推导每卡通信量
 _COMM = ("allreduce", "all2all", "all_gather", "reduce_scatter")
 
-# 分片区（SP 序列并行）：reduce_scatter 之后、all_gather 之前的算子
-# —— 在 [M/tp, d] 分片上跑（norm/hc/router），激活与计算 ÷ tp
-# ★ 数据本地性：输入由本卡上一环节产出（不需要其他 core 供数）
-#   → 访存走 L1（elementwise 通道，见 hw_model.memory_path）
-_SHARD = ("attn_norm", "ffn_norm", "hc_pre_attn", "hc_post_attn",
+# 数据本地性判定（elementwise 通道走 L1 的条件）：
+# 输入由本卡上一环节产出、无需其他 core 供数的算子。
+# AllReduceEP 布局无 SP 分片 → norm/hc/router 回全量 M，
+# 但输入仍是本卡 norm 链条产出的（上一层的 allreduce 结果，各卡同持），
+# 保留 L1 通路（数据本地性质未变）。
+_LOCAL = ("attn_norm", "ffn_norm", "hc_pre_attn", "hc_post_attn",
           "hc_pre_ffn", "hc_post_ffn", "router", "glm_router")
 
 
 def is_shard_op(name: str) -> bool:
-    """该算子是否在 SP 分片区（数据本地 → 激活走 L1）"""
-    return name in _SHARD
+    """该算子数据是否本地（→ 激活走 L1）"""
+    return name in _LOCAL
 
 
 # 列分片中间量（COL 输出的后续逐元素环节）：全部流量都在被 tp 切的维度上
@@ -97,20 +104,24 @@ def shard_op(op, run, params: dict):
     dp = max(getattr(run, "dp", 1), 1)
     name = op.name
 
-    # ---- 通信原语：ops 给全量数据体，此处推导每卡通信量 ----
+    # ---- 通信原语：ops 给全量数据体，此处按并行模式推导每卡量 ----
+    ep = max(getattr(run, "ep", 1), 1)
+    mode = (params.get("parallel_mode") or "allreduce_ep")
     if name in _COMM:
-        ep = max(getattr(run, "ep", 1), 1)
         b = op.bytes_total
         tag = []
-        if name in ("all_gather", "reduce_scatter"):
-            # 每卡收/发 (tp-1)/tp 份（自己那 1/tp 份不走网络）
+        if name == "allreduce":
+            # ring allreduce：每卡收/发 2·(tp-1)/tp 份
             b *= (tp - 1) / tp if tp > 1 else 0.0
             tag.append(f"×{(tp - 1)}/{tp}")
-        elif name == "all2all":
-            # 本卡分片 M/dp/tp 的 k 个对 × 远端比例 (ep-1)/ep，两趟已含在全量里
-            b /= tp
-            b *= (ep - 1) / ep if ep > 1 else 0.0
-            tag.append(f"÷{tp}×{(ep - 1)}/{ep}")
+        elif mode == "dispatch":
+            if name in ("all_gather", "reduce_scatter"):
+                b *= (tp - 1) / tp if tp > 1 else 0.0
+                tag.append(f"×{(tp - 1)}/{tp}")
+            elif name == "all2all":
+                b /= tp
+                b *= (ep - 1) / ep if ep > 1 else 0.0
+                tag.append(f"÷{tp}×{(ep - 1)}/{ep}")
         if dp > 1:
             b /= dp
             tag.append(f"dp÷{dp}")
@@ -133,7 +144,7 @@ def shard_op(op, run, params: dict):
         tag.append(f"dp÷{dp}")
 
     if name in EXPERTS:
-        # 专家：ep 切分（注意力 tp 不管专家）
+        # 专家切分：按并行模式推导本卡计算量
         moe = params.get("moe") or {}
         k = moe.get("num_experts_per_tok", 2)
         sh = moe.get("n_shared_experts", 0) or 0
@@ -141,23 +152,28 @@ def shard_op(op, run, params: dict):
         ep = max(getattr(run, "ep", 1), 1)
         m_full = gemm[0] if gemm else 1
         m_eff = m_full / dp                      # 每副本批量
-        m_shard = m_eff / tp                     # 本卡 token 分片
-        # 收到的 token-expert 对：ep>1 走 dispatch（全系统 M·k 对均摊到 ep 卡）；
-        # ep=1 专家全本地（只算自己分片的对）
-        pairs = m_eff * k / ep if ep > 1 else m_shard * k
-        m_pairs = pairs + m_shard * sh           # + 共享专家（本地分片上跑）
-        n_full = min(E, max(m_full * k, k))      # 编译基准（全量批量并集）
-        n_eff = min(E, max(m_eff * k, k))        # 本副本并集（dp 分批后实际服务的请求）
-        n_card = n_eff / ep + sh                 # 本卡持有（ep=1 → 全部专家）
-        # 缩放（编译公式的全量值 → 本卡值）
-        fl *= m_pairs / (m_full * (k + sh))
+        if mode == "dispatch":
+            # dispatch 模式：SP 分片 [M/tp] 的 token 发给专家
+            # 本卡算的对 = 本卡分片的 k 路 ÷ ep + 共享专家在本卡分片上跑
+            m_shard = m_eff / tp
+            pairs = m_shard * k / ep * ep + m_shard * sh / tp * tp  # 简化：全系统对均摊
+            pairs = m_eff * k / ep + m_eff * sh / tp  # 精确：分发后每卡收 M·k/ep 对 + 共享 ÷tp
+        else:
+            # allreduce_ep 模式：每卡算全量 token 的对
+            pairs = m_eff * k / ep + m_eff * sh
+        n_full = min(E, max(m_full * k, k))      # 编译基准
+        n_eff = min(E, max(m_eff * k, k))        # 本副本并集
+        n_card = n_eff / ep + sh                 # 本卡持有
+        # 缩放
+        fl *= pairs / (m_full * (k + sh))
         w *= n_card / (n_full + sh)
-        act *= m_pairs / m_full                  # 激活按对（dispatch 携带 k 份副本）
-        wr *= m_pairs / m_full
+        act *= pairs / m_full
+        wr *= pairs / m_full
         if gemm:
-            k_eff = (k / ep if ep > 1 else k / tp) + sh / tp
-            gemm = (m_pairs, max(gemm[1] * k_eff / (k + sh), 1), gemm[2])
+            k_eff = (k / ep + sh) if mode != "dispatch" else (k / ep + sh / tp)
+            gemm = (pairs, max(gemm[1] * k_eff / (k + sh), 1), gemm[2])
         tag.append(f"ep÷{ep}" if ep > 1 else "exp本地")
+
     elif name in COL:
         fl /= tp
         w /= tp
@@ -194,8 +210,8 @@ def shard_op(op, run, params: dict):
         if dp > 1:
             fl /= dp; act /= dp; wr /= dp
         tag.append(f"tp÷{tp}" if tp > 1 else "")
-    elif name in _SHARD:
-        # 分片区（SP）：在 [M/tp] 分片上跑 —— 激活/计算/写回 ÷ tp（再 ÷ dp）
+    elif name in _LOCAL and mode == "dispatch":
+        # dispatch 模式：SP 分片区（norm/hc/router 在 [M/tp] 分片上跑）
         fl /= tp; act /= tp; wr /= tp
         if dp > 1:
             fl /= dp; act /= dp; wr /= dp

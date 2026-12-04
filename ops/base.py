@@ -60,6 +60,15 @@ class OpCtx:
         return self.phase == "prefill"
 
     @property
+    def parallel_mode(self) -> str:
+        """并行通信模式（来自模型 YAML）：
+        - allreduce_ep：层尾 allreduce 归约（GLM-5.3 的方式）
+        - dispatch：a2a 分发/汇合 + SP 分片（DeepSeek 的方式）
+        - 默认 allreduce_ep（未声明时）
+        """
+        return self.p.get("parallel_mode") or "allreduce_ep"
+
+    @property
     def seq(self) -> int:
         """本阶段的 Q 序列长度（decode = 1）"""
         return self.S if self.is_prefill else 1

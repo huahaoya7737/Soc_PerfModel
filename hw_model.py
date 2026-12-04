@@ -9,6 +9,8 @@
   - 存储：三级（L1/L2/L3），L3 可含多介质（HBF/LPDDR），各有带宽与容量
 
 单向依赖：不 import 算子库（v2 DSE 可自由换硬件）。
+并行布局（AllReduceEP）：通信只发生在层尾 allreduce（tp 组内 ring 归约）；
+其余算子的数据路径全在本卡内（详见 sharding.py）。
 """
 from __future__ import annotations
 
@@ -34,7 +36,7 @@ except ImportError:
 STAGE_TIMING_SERIAL = False   # False = roofline 口径：t_op = max(t_comp, t_mem)
                               # （计算与搬运流水重叠，分段取慢者）
                               # True = 串行口径：搬完再算（t_comp + t_mem）
-STAGE_IGNORE_L2 = True        # 屏蔽 L2：链路 L3 → L1 直达（不进 path/驻留判定）
+STAGE_IGNORE_L2 = False       # v2：L2 启用——tile 调度层（block 缓存 + 带宽分配）
 STAGE_IGNORE_L3_CACHE = True  # 屏蔽 L3 的 with_cache 语义（不建模缓存命中）
 
 
@@ -459,7 +461,8 @@ def memory_path(hw: HwInfo, traffic: float, bytes_weights: float = 0.0,
 
     - 权重（静态、可预取）：放得下 L1 → L1 暂存道（预取，1×）；
       放不下 → HBF → 寄存器直达（不过 L1）
-    - 分片区算子（数据本地性：SP 分片的 norm/hc/router，输入本地产出）：
+    - 数据本地算子（norm/hc/router——输入由本卡链条产出，无需其他 core 供数；
+      AllReduceEP 布局下为全量 M，但数据在各卡同持，本地性质不变）：
       激活/写回 → L1 处理（收发都过 L1，流式）
     - GEMM/规约类（tensor 通道）激活/写回：LPDDR → 寄存器直达（不流经 L1）
     - （L2 未屏蔽时可作为权重的更大暂存级；本阶段屏蔽）
@@ -498,7 +501,7 @@ def memory_path(hw: HwInfo, traffic: float, bytes_weights: float = 0.0,
     # ---- 激活/写回道 ----
     if a_part > 0:
         if elementwise:
-            # 分片区算子（数据本地，无需其他 core 供数）：在 L1 里处理
+            # 数据本地算子（无需其他 core 供数）：在 L1 里处理
             # —— 收发都过 L1（流式，不作容量驻留判定）
             if l1 is not None and l1.bandwidth > 0:
                 out.append(("L1", l1.bandwidth, a_part,
@@ -535,10 +538,34 @@ def check_fits(hw: HwInfo, weights_bytes: float, kv_bytes: float = 0.0,
 # AllReduce（沿用 LLMCompass 两阶段公式，参数来自新 schema）
 # ---------------------------------------------------------------------------
 def allreduce_latency(hw: HwInfo, data_bytes: float, n_devices: int) -> float:
-    """AllReduce 两阶段（ring reduce + broadcast）。FC/RING 拓扑。"""
-    if n_devices <= 1:
+    """AllReduce ring 两阶段（reduce-scatter + all-gather）。
+
+    保留旧接口（兼容）：内部调 link_level 统一公式。
+    """
+    lv = link_level(hw, n_devices)
+    if lv is None:
         return 0.0
-    N = n_devices
+    return lv.latency + data_bytes / lv.bandwidth
+
+
+def link_level(hw: HwInfo, n_devices: int, pattern: str = "ring") -> MemLevel:
+    """链路作为一种「搬运道」（与 HBF/LPDDR/L1 同一范式的 MemLevel）
+
+    ring 公式改写为统一形式：t = latency + bytes / bandwidth
+
+    展开：
+      t = (N-1)·(lat + data/N/bw_edge) + data/N/bw_bcast
+        = (N-1)·lat + data · [(N-1)/(N·bw_edge) + 1/(N·bw_bcast)]
+        = latency_link + data / bw_link
+
+    其中：
+      latency_link = (N-1) · link_latency
+      bw_link = N / [(N-1)/bw_edge + 1/bw_bcast]    ← 常数（给定 N 和链路规格）
+
+    归约的计算量（逐元素加法）由 eval_op 作为 flops 计入 vector 通道，
+    不在此处——链路只管搬运。
+    """
+    N = max(n_devices, 2)
     if hw.topology == "FC":
         edge_both = hw.link_bw_both * hw.link_count / (N - 1)
         edge_one = hw.link_bw_per_dir * hw.link_count / (N - 1)
@@ -546,9 +573,8 @@ def allreduce_latency(hw: HwInfo, data_bytes: float, n_devices: int) -> float:
         edge_both = hw.link_bw_both * hw.link_count
         edge_one = hw.link_bw_per_dir * hw.link_count
     if edge_both <= 0 or edge_one <= 0:
-        return 0.0
-    data_per_dev = data_bytes / N
-    # 新 schema 无 flit/payload 字段 → 按无包头开销的简化式
-    lat = (hw.link_latency + data_per_dev / edge_both) * (N - 1)
-    lat += data_per_dev / edge_one
-    return lat
+        return None
+    lat = (N - 1) * hw.link_latency
+    bw = N / ((N - 1) / edge_both + 1 / edge_one)
+    return MemLevel(name="LINK", bandwidth=bw, capacity=float("inf"),
+                    latency=lat, type="link", role="comm")

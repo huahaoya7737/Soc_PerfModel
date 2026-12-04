@@ -26,7 +26,7 @@ python analyzer.py -m config/model/<模型>.yaml -a config/hardware.yaml \
 | 参数 | 位置 | 内容 |
 |------|------|------|
 | `-m` | `config/model/*.yaml` | 模型规格与架构 |
-| `-a` | `config/hardware.yaml` | 硬件规格（峰值算力 + 效率因子 + 分级存储） |
+| `-a` | `config/hardware.yaml` | 硬件规格（峰值算力 + 分级存储 + 互联） |
 | `-c` | `config/runtime.yaml` | 运行配置（precision / bs / seqlen / tp dp ep） |
 
 ---
@@ -36,7 +36,8 @@ python analyzer.py -m config/model/<模型>.yaml -a config/hardware.yaml \
 ```
 perfmodel/                     （仓库内容 = 纯代码 + 溯源存档）
 ├── analyzer.py       主入口（三件套 → TTFT/TPOT + 逐算子分解）
-├── hw_model.py       硬件派生（峰值/效率/分级存储/延迟/AllReduce/阶段开关）
+├── hw_model.py       硬件派生（峰值/分级存储/延迟/AllReduce/link_level）
+├── tiling.py         ★ v2 tile 调度层（搜索最优 L1/L2 tile 配置，效率涌现）
 ├── sharding.py       并行切分策略层（tp/dp/ep → 单卡视角；独立于算子公式）
 │
 ├── ops/              算子库（声明式注册）
@@ -98,7 +99,7 @@ DEEPSEEK.md           算例文档（逐算子实算数值，内部）
   bytes_weights, bytes_write, gemm, bytes_kv_cache, note)`
 - 新算子名必须同时登记：`stages.py · STAGE_OF`（数据阶段）+
   `deps.py · CONSUMES`（DAG 边，执行图和通路图用）——漏了导入即报错
-- 大小 GEMM 判定自动生效（给 `gemm=(M,N,K)` 就行）
+- GEMM 走 tile 搜索（给 `gemm=(M,N,K)` → tiling.py 搜索最优配置，效率从流水线涌现）
 
 ### 想改硬件（新介质/新层级/新拓扑）
 
@@ -142,7 +143,7 @@ DEEPSEEK.md           算例文档（逐算子实算数值，内部）
 
 ### ⓪ 硬件架构图
 
-一眼看清硬件 spec：计算单元（峰值 + 效率因子）、**GEMM 判定参数**（核数 / 阵列维度 /
+一眼看清硬件 spec：计算单元（峰值）、**阵列维度**（核数 / 阵列 M×N×K /
 K 与 wave 阈值）、存储层级（L1 与 L3 各介质）、设备互联。
 源是 `config/hardware.yaml`，改硬件只重绘这一张。
 
@@ -257,7 +258,7 @@ Markdown 报告：硬件派生信息、参数量与显存需求、TTFT/TPOT、�
      GEMM/规约类（tensor 通道）激活/写回 → LPDDR 直达寄存器
 
 ③ t_op = max(t_comp, t_w, t_a)   # roofline 分段选择
-     = 性能域的 min(峰值×eff, 带宽×AI)——同一式两种写法
+     = 性能域的 min(峰值, 带宽×AI)——同一式两种写法（v2：无 eff，效率从 tile 涌现）
 
 TTFT = Σ t_op (prefill)      TPOT = Σ t_op (decode, KV 位置取 S + So/2 + 1)
 ```
@@ -269,10 +270,15 @@ TTFT = Σ t_op (prefill)      TPOT = Σ t_op (decode, KV 位置取 S + So/2 + 1)
 - 脊点（L1 口径）≈ 算力/带宽：AI 过脊点算力受限，低于则带宽受限
   （decode 的 AI 整体左移 seq_len 倍 → 全线带宽墙）
 
-**大/小 GEMM 判定（用户定义）**：`K ≥ 512 且 wave ≥ 3 → 大 GEMM`
+**v2 tile 搜索（替代大/小 GEMM 判定）**：`tiling.py` 统一维护
 
 ```
-wave = ceil(M/阵列M维) × ceil(N/阵列N维) ÷ 核数
+搜索空间：L1 tile [M_t,N_t,K_t] × L2 block [M_b,N_b] × 调度序
+评估：流水线 = t_fill + n_steps × max(t_compute, t_transfer)
+输出：最优配置 + 涌现效率 + 瓶颈（compute/L1/L2）
+```
+
+旧口径（大/小 GEMM 判定 + eff 表）已废弃。wave = ceil(M/阵列M维) × ceil(N/阵列N维) ÷ 核数
      = ceil(M/16) × ceil(N/16) ÷ 16
 ```
 一个阵列块 = tensor core 一次 pass 的输出（16×16）；16 核各领一块并行，
@@ -281,7 +287,7 @@ wave = 轮数。K 下限 = 数据复用；wave 下限 = 流水填满。
 按定义 M=1 且 N 大的 decode GEMM 仍判大。
 
 **已知边界（本阶段屏蔽——config 完整保留，屏蔽在 `hw_model` 的阶段开关）**：
-- `STAGE_IGNORE_L2`：L2 不进链路/驻留判定（config 里的 L2 保留；关开关即恢复三级链）
+- `STAGE_IGNORE_L2 = False`：v2 启用 L2——tile 调度层（block 缓存 + 带宽分配）
 - `STAGE_IGNORE_L3_CACHE`：L3 的 `with_cache` 语义不建模（缓存命中）
 - 不建模 L2 容量逐出重读、算子融合
 - 各级访问延迟按固定值（latency 字段，估计值待确认）
@@ -318,36 +324,57 @@ weight_storage:
 
 ## 并行策略（tp=attention、ep=MoE、dp=请求）
 
-**层内数据流（设计 2026-11-30）**：
+**⚠ 通信模式与模型架构相关——以下为 GLM-5.3 的参考实现口径**：
+
+| 模型 | EP 实现方式 | 通信原语 | 参考来源 |
+|------|-----------|---------|---------|
+| **GLM-5.3** | AllReduceEP（专家算全量对，部分和层尾归约）| **allreduce** | HuggingFace PR #51478 / vLLM glm4_moe |
+| DeepSeek-V4 | dispatch/combine（专家只收分发的对）| all2all + ag/rs | vLLM FusedMoE use_all2all_kernels |
+| Qwen（dense）| 无 MoE | allreduce（tp 部分和归约）| 标准 RowParallel |
+
+> 当前代码实现的是 **AllReduceEP 口径**（GLM-5.3 的方式）。
+> DeepSeek 的 dispatch 模式（a2a）已定义但 `when=False` 未启用——
+> 如需按模型切换通信模式，改 `ops/common.py` 的 when 条件即可
+> （算子公式不依赖具体通信布局）。
+
+**GLM-5.3 的层内数据流（AllReduceEP）**：
 
 ```
-完整激活 [M, d]
-  → attention（tp 列并行：QKV/o 权重 ÷tp，每卡算全部 token）
-  → reduce_scatter（tp 组：归约+散射 → 每卡 [M/tp, d] 分片）
-  → [SP 分片区] norm/hc/router 在分片上跑（激活 ÷tp）
-  → MoE（ep）：all2all dispatch → 每卡 E/ep 个专家算收到的对
-              → all2all combine 送回分片
-  → all_gather（拼回 [M, d] → 下一层 attention）
-dense FFN 层：走 tp（all_gather → 列/行切 → reduce_scatter，无 a2a）
+完整激活 [M, d]（各卡同持——上一层 allreduce 的结果）
+  → attention（tp 列并行：QKV/o 权重 ÷tp，每卡算全部 token 的 H/tp 头）
+      输出 = 部分和（不通信，攒到层尾归约）
+  → norm / hc / router（全量 M，数据本地 → 激活走 L1）
+  → MoE（AllReduceEP）：
+      每卡 E/ep 个路由专家，直接算全量 token 的对（M·k/ep 对）
+      + 共享专家全量 M（每卡复制）
+      输出 = 部分和
+  → allreduce（层尾归约，tp 组 ring：各卡部分和求和 → 结果广播回各卡）
+  → 下一层
+
+dense FFN 层：同结构（tp 列/行切分 → 部分和 → 层尾 allreduce）
 ```
+
+**GLM-5.3 从 dataflow 角度：只有 allreduce 跨卡**——其余算子的数据路径全在本卡内
+（LPDDR/HBF/L1 → 寄存器 → LPDDR），并行体现在"本卡算多少份"。
+（DeepSeek 的 dispatch 模式则 a2all 也跨卡——分发/汇合本身就是数据搬运。）
 
 | 维度 | 切什么 | 效果 |
 |------|--------|------|
-| **tp** | attention/稠密投影（列并行 N÷tp）| 每卡 H/tp 头；输出部分和 → rs |
-| **ep** | MoE 专家（E/ep 每卡）| dispatch 收 M·k/ep 对；共享专家在本地分片跑 |
+| **tp** | attention/稠密投影（列并行 N÷tp）| 每卡 H/tp 头；输出部分和 |
+| **ep** | MoE 专家（E/ep 每卡）| 每卡算全量 M·k/ep 对 + 共享专家全量 |
 | **dp** | 请求（批量 ÷dp）| 副本独占卡组 |
 
-**通信原语**（替代旧 allreduce）：
+**通信（唯一原语）**：
 
 | 原语 | 位置 | 字节/卡 | 组 |
 |------|------|--------:|---|
-| reduce_scatter | attention 后（dense FFN 后再加一对）| M·d·W·(tp−1)/tp | tp |
-| all_gather | attention 前（dense FFN 前再加一对）| M·d·W·(tp−1)/tp | tp |
-| all2all | MoE dispatch+combine | 2·(M/tp)·k·d·W·(ep−1)/ep | ep |
+| allreduce | 层尾（partial 求和）| 2·M·d·W·(tp−1)/tp ÷dp | tp |
+
+归约本身是分布式 ring：各卡沿环互传、边流边加、每卡归约 1/N 块。
 
 **资源语义**：`dp × max(tp, ep) ≤ 卡数`——超额合法（共卡时间复用减速，
 带宽/算力守恒）；硬约束只剩容量、整除性、tp/ep ≤ 卡数。
-**dp 等价性已验证**：dp2×tp2×ep2 ≡ tp2×ep2×bs4（逐位一致）。
+**dp 等价性已验证**：dp2×tp1 ≡ tp1×bs4（无减速配置下逐位一致）。
 
 
 
@@ -435,7 +462,7 @@ device:
   tensor:
     size: [<m>, <n>, <k>]               # 每核脉动阵列 M×N×K（wave 判定用）
     peak: { bf16: <每核峰值> }           # 每核峰值（聚合 = ×npu_core_count）
-    eff:  { large_gemm: <..>, small_gemm: <..>, attention: <..>, default: <..> }
+    # eff 表已废弃（v2 由 tile 搜索涌现效率）
   vector:
     peak: { bf16: <每核峰值> }           # 每核（聚合 ×npu_core_count）
   memory:
@@ -460,7 +487,8 @@ wave 直接用阵列维度。
   无 `role` 标注时回退为"装得下且最快"。
 - **存储层级必须同时给 `capacity` 与 `bandwidth`**——只给容量会直接报错
   （`hw_model.py` 不再接受"容量-only"写法）
-- **效率因子按算子类别生效**（`hw_model.py` 内建算子→类别映射表）
+- **v2 无效率因子**——GEMM 效率由 tiling.py 的 tile 流水线涌现；
+  vector 算子直接用向量峰值
 - **单位支持字符串**（`1TB` / `500GB` / `32MB`），由 `parse_size()` 解析
 - ⚠️ YAML 科学计数法**须带符号**：`25e9` 会被当字符串，须写 `25.0e+9`
 - **驻留判断**：工作集 ≤ L1+L2 容量 → 用 L2 带宽；否则按容量选 L3 中带宽最高的介质

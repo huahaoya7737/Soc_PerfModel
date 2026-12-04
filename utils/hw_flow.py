@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
-"""utils/hw_flow.py · op → 硬件 数据流转（流程图）
+"""utils/hw_flow.py · 逐算子的数据搬运流程图
 
-每条路径画成一条**流程链**：数据每到一处就画一个节点、跳一次就画一个箭头。
-节点数量随实际路径变化（不是固定四列）：
+**思路**：每行 = 一个算子（或同类算子组），展示它的数据从哪里来、
+经过什么路、进哪个计算单元。从编译结果自动生成。
 
-    数据装得进 L1  →  [L1] ─→ [计算]                                  2 个节点
-    装得进 L2      →  [L2] ─→ [L1] ─→ [计算]                          3 个节点
-    装不下片上     →  [DRAM] ─→ [L2] ─→ [L1] ─→ [计算]                4 个节点
+分类逻辑（与 hw_model.memory_path / sharding.is_shard_op 一致）：
 
-算完之后沿原路写回，用回环箭头表示（终点回指起点）。
+  激活来源判定：
+    - SP 分片区算子（norm/hc/router）→ 数据本地产出 → L1 直接取
+    - 全量区算子（QKV/attention/FFN）→ 输入含其他卡的 token（allgather 拼回）
+      → LPDDR 直达寄存器
+    - 专家（ep 区）→ dispatch 收到的对 → LPDDR → 寄存器
 
-相同路径（存储序列 + 计算单元 + 瓶颈都一致）的算子合并为一条链；
-不同路径各占一条链。
+  权重来源判定：
+    - 放得下 L1 → L1 暂存（预取）
+    - 放不下    → HBF 直达寄存器
 
-所有数字来自实际计算（memory_path 的逐级流量/耗时 + eval_op 的
-channel / bound / bytes_read / bytes_write），换硬件换模型自动重排。
+  通信：
+    - allreduce → 链路收发（不进计算单元）
 """
 from __future__ import annotations
 
@@ -26,17 +29,24 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import FancyArrowPatch
 
 from . import style
+from sharding import is_shard_op
 
 style.setup()
 
-MIN_SHARE = 0.002
+MIN_SHARE = 0.001
 
-LV_COLOR = {"L3": "#fcd34d", "L2": "#a7f3d0", "L1": "#86efac"}
-CH_COLOR = {"tensor": "#93c5fd", "vector": "#f9a8d4"}
+# 源/终点样式
+BOX = {
+    "HBF":   {"color": "#fef3c7", "label": "HBF",     "sub": "权重冷存储"},
+    "LPDDR": {"color": "#bfdbfe", "label": "LPDDR",   "sub": "激活/KV"},
+    "L1":    {"color": "#bbf7d0", "label": "L1",      "sub": "SMEM"},
+    "LINK":  {"color": "#f3e8ff", "label": "链路",     "sub": "跨卡"},
+    "tensor": {"color": "#93c5fd", "label": "Tensor",  "sub": "核心"},
+    "vector": {"color": "#f9a8d4", "label": "Vector",  "sub": "核心"},
+    "comm":   {"color": "#e9d5ff", "label": "通信",    "sub": ""},
+}
 BOUND_COLOR = {"compute": "#fca5a5", "memory": "#93c5fd", "comm": "#c4b5fd"}
 BOUND_TEXT = {"compute": "#7f1d1d", "memory": "#1e3a8a", "comm": "#4c1d95"}
-BOUND_LABEL = {"compute": "算力受限", "memory": "访存受限", "comm": "通信受限"}
-LV_TITLE = {"L3": "DRAM", "L2": "L2 SRAM", "L1": "L1/SMEM"}
 
 
 def _fb(b: float) -> str:
@@ -47,11 +57,59 @@ def _fb(b: float) -> str:
 
 
 def _fm(t: float) -> str:
-    return f"{t * 1e3:.2f}ms" if t * 1e3 >= 0.1 else f"{t * 1e6:.0f}µs"
+    return f"{t * 1e3:.1f}ms" if t * 1e3 >= 0.1 else f"{t * 1e6:.0f}µs"
+
+
+def _op_lane(r: dict) -> str:
+    """判定算子的数据通路类型
+
+    通信算子（allreduce）：数据从本卡 LPDDR 读入寄存器→经链路与
+    其他卡交换→在计算单元上归约→写回本卡 LPDDR。
+    → 返回 "LPDDR+REMOTE"（两个数据源：本卡 + 其他卡）
+
+    普通算子：从实际 path 输出取经过的介质
+    → "HBF+LPDDR" / "L1" / "LPDDR" 等
+    """
+    if r["bound"] == "comm":
+        return "LPDDR+REMOTE"
+
+    srcs = []
+    for n, _bw, _lt, _t in r.get("path", []):
+        if n.startswith("L3:hbf") and "HBF" not in srcs:
+            srcs.append("HBF")
+        elif n.startswith("L3:lpddr") and "LPDDR" not in srcs:
+            srcs.append("LPDDR")
+        elif n == "L1" and "L1" not in srcs:
+            srcs.append("L1")
+    if not srcs:
+        srcs = ["L1"]
+    return "+".join(srcs)
+
+
+def _lane_desc(op_name: str, srcs: str) -> str:
+    """给通路一个人类可读的说明"""
+    if "REMOTE" in srcs:
+        return "ring归约(分布式)：各卡沿环互传、边流边加，每卡归约1/N块"
+    parts = []
+    if "HBF" in srcs:
+        parts.append("权重放不下 L1 → HBF 直达")
+    if "L1" in srcs and "HBF" in srcs:
+        parts[-1] = "权重放得下 → L1 暂存；激活也走 L1"
+    elif "L1" in srcs:
+        if is_shard_op(op_name):
+            parts.append("本地激活（分片区产出）→ L1 直接取")
+        else:
+            parts.append("权重暂存 L1")
+    if "LPDDR" in srcs:
+        if is_shard_op(op_name):
+            parts.append("激活走 LPDDR")
+        else:
+            parts.append("激活（跨卡/全量）→ LPDDR 直达")
+    return "；".join(parts) if parts else srcs
 
 
 def draw(res: dict, path: str | Path, phase: str = "prefill") -> Path:
-    hw, rows = res["hw"], res["rows"]
+    hw, rows, spec, run = res["hw"], res["rows"], res["model"], res["run"]
     rs = [r for r in rows if r["phase"] == phase]
     if not rs:
         raise ValueError(f"{phase} 阶段没有算子数据")
@@ -59,175 +117,315 @@ def draw(res: dict, path: str | Path, phase: str = "prefill") -> Path:
 
     total_t = sum(r["time_s"] for r in rs) or 1.0
 
-    # ---- 按路径签名分组 ----
-    groups: dict[tuple, dict] = {}
+    # ---- 按算子名聚合（跨层求和）----
+    op_agg: dict[str, dict] = {}
     for r in rs:
-        seq = tuple(dict.fromkeys(
-            "L3" if n.startswith("L3") else n
-            for n, _b, _lt, _t in r.get("path", []))) or ("L1",)
-        # 分组键 = 层级链 + 计算单元（tensor/vector 是不同终点，分开两行）
-        key = (seq, r["channel"])
-        g = groups.setdefault(key, {
-            "t": 0.0, "rd": 0.0, "wr": 0.0, "tc": 0.0,
-            "lvl": {}, "ops": set(), "eff": r.get("eff", 1.0),
-            "bw_t": defaultdict(float),
+        name = r["op"]
+        g = op_agg.setdefault(name, {
+            "t": 0.0, "tc": 0.0, "tm": 0.0, "rd": 0.0, "wr": 0.0,
+            "ch": r["channel"], "bound": r["bound"],
+            "path": r.get("path", []), "op_r": r,
+            "par_note": r.get("note", ""),
         })
         g["t"] += r["time_s"]
+        g["tc"] += r["t_compute_s"]
+        g["tm"] += r["t_memory_s"]
         g["rd"] += r["bytes_read"]
         g["wr"] += r["bytes_write"]
-        g["tc"] += r["t_compute_s"]
-        for nm, bw, lt, tv in r.get("path", []):
-            k = "L3" if nm.startswith("L3") else nm
-            e = g["lvl"].setdefault(k, {"traffic": 0.0, "time": 0.0, "bw": bw})
-            e["traffic"] += lt
-            e["time"] += tv
-        g["bw_t"][r["bound"]] += r["time_s"]
-        g["ops"].add(r["op"])
 
-    items = [(k, g) for k, g in sorted(groups.items(), key=lambda kv: -kv[1]["t"])
+    items = [(name, g) for name, g in
+             sorted(op_agg.items(), key=lambda kv: -kv[1]["t"])
              if g["t"] / total_t >= MIN_SHARE]
     n = len(items)
 
-    TOP_EXTRA = 2.75
-    fig, ax = plt.subplots(figsize=(15.0, 1.75 * n + TOP_EXTRA))
-    ax.set_xlim(0, 158)
-    ax.set_ylim(0, n * 1.75 + TOP_EXTRA)
+    # ---- 画布 ----
+    LANE_H = 3.2
+    HEADER_H = 2.8
+    FOOTER_H = 1.8
+    # 多源行（HBF+LPDDR / LPDDR+REMOTE）额外加宽
+    lane_heights = []
+    for _name, _g in items:
+        _srcs = _op_lane(_g)
+        _n_src = len(_srcs.split("+")) if isinstance(_srcs, str) else 1
+        lane_heights.append(LANE_H + (0.8 if _n_src > 1 else 0.0))
+    fig_h = sum(lane_heights) + HEADER_H + FOOTER_H
+    fig_w = 20.0
+    fig, ax = plt.subplots(figsize=(fig_w, fig_h))
+    ax.set_xlim(0, 200)
+    ax.set_ylim(0, fig_h)
     ax.axis("off")
 
-    NW, NH = 13.0, 0.74          # 节点宽/高
-    X0, X_END = 40.0, 120.0      # 链条起止 x
-    X_VERDICT = 140.0
+    # 布局
+    X_NAME = 2.0         # 算子名列
+    W_NAME = 22.0
+    X_SRC_BASE = 28.0    # 源节点起始区
+    SRC_GAP = 22.0       # 多源间距
+    X_SINK = 105.0       # 计算单元
+    X_BOUND = 135.0      # 瓶颈
+    X_TIME = 155.0       # 耗时
+    X_DESC = 165.0       # 通路说明
+    NW = 19.0
+    NH = 1.5
 
     # ---- 表头 ----
-    yh = n * 1.75 + 1.90
-    ax.text(2, yh, "路径（算子） / 占用", ha="left", va="center",
-            fontsize=9.4, fontweight="bold", color="#0f172a")
-    ax.text(X0 - 8, yh, "数据流转：每到一处一个节点，每跳一次一个箭头",
-            ha="left", va="center", fontsize=9.4, fontweight="bold", color="#0f172a")
-    ax.text(X_VERDICT, yh, "结果", ha="center", va="center",
-            fontsize=9.4, fontweight="bold", color="#0f172a")
-    ax.plot([0, 158], [yh - 0.22] * 2, color="#cbd5e1", lw=1.0)
+    yh = fig_h - 1.2
+    headers = [
+        (X_NAME, "算子"),
+        (X_SRC_BASE + 10, "数据源"),
+        (X_SINK, "计算单元"),
+        (X_BOUND, "瓶颈"),
+        (X_TIME, "耗时"),
+        (X_DESC, "通路说明"),
+    ]
+    for x, h in headers:
+        ax.text(x, yh, h, ha="left" if x == X_NAME else "center",
+                va="center", fontsize=9.5, fontweight="bold", color="#0f172a")
+    ax.plot([0, 200], [yh - 0.25] * 2, color="#cbd5e1", lw=1.2)
 
-    for i, ((seq, ch), g) in enumerate(items):
-        # 主导瓶颈（按耗时加权）；混合时在结果格里标出各占比
-        bd = max(g["bw_t"].items(), key=lambda kv: kv[1])[0] if g["bw_t"] else "memory"
-        mixed = len([v for v in g["bw_t"].values() if v > 0]) > 1
-        yc = (n - i - 1) * 1.75 + 1.15
+    y_cursor = FOOTER_H
+    for i, (name, g) in enumerate(items):
+        lh = lane_heights[i]
+        yc = fig_h - HEADER_H - y_cursor - lh / 2
+        y_cursor += lh
         share = g["t"] / total_t
+        r = g["op_r"]
 
-        # ---- 左：路径文本 + 算子 + 占比 ----
-        chain_txt = " → ".join([LV_TITLE.get(s, s) for s in seq] + ["计算"])
-        ax.text(2, yc + 0.42, f"{chain_txt}　{share * 100:.1f}%", ha="left",
-                va="center", fontsize=8.0, fontweight="bold", color="#0f172a")
-        ops = sorted(g["ops"])
-        ops_txt = ", ".join(ops[:4]) + (f" 等 {len(ops)} 个" if len(ops) > 4 else "")
-        ax.text(2, yc + 0.02, ops_txt, ha="left", va="center", fontsize=6.3,
-                color="#475569")
-        ax.add_patch(mpatches.Rectangle((2, yc - 0.40), 30, 0.13,
+        # ---- 算子名 + 占比 ----
+        display = name.replace("_", "\n") if len(name) > 14 else name
+        ax.text(X_NAME, yc + 0.3, display, ha="left", va="center",
+                fontsize=7.5, fontweight="bold", color="#0f172a")
+        # 占比条
+        bar_w = 18.0
+        ax.add_patch(mpatches.Rectangle((X_NAME, yc - 0.5), bar_w, 0.16,
                                         facecolor="#e2e8f0", edgecolor="none"))
-        ax.add_patch(mpatches.Rectangle((2, yc - 0.40), 30 * share, 0.13,
-                                        facecolor="#475569", edgecolor="none"))
+        ax.add_patch(mpatches.Rectangle((X_NAME, yc - 0.5), bar_w * share, 0.16,
+                                        facecolor="#64748b", edgecolor="none"))
+        ax.text(X_NAME + bar_w + 0.5, yc - 0.42, f"{share*100:.1f}%",
+                ha="left", va="center", fontsize=6.5, color="#64748b")
 
+        # ---- 数据通路 ----
+        srcs_str = _op_lane(g)
+        if "REMOTE" in srcs_str:
+            # 跨卡归约完整管线：
+            # 其他卡(链路) → 本卡LPDDR → Vector(归约) → 本卡LPDDR → 链路广播回所有卡
+            t_l3 = g.get("tm", 0.0)
+            lane_w = 80.0  # 管线总宽
 
-        # ---- 链条：按实际经过的层级逐节点排布 ----
-        nodes = list(seq) + ["CH"]
-        cnt = len(nodes)
-        xs = ([X0 + k * (X_END - X0) / (cnt - 1) for k in range(cnt)]
-              if cnt > 1 else [X0])
+            # 5 个节点的 x 坐标
+            x1 = X_SRC_BASE            # 源：本卡LPDDR（上）+ 其他卡（下）
+            x2 = x1 + 22.0             # Vector(归约)
+            x3 = x2 + 20.0             # 本卡 LPDDR（结果）
+            x4 = x3 + 20.0             # 链路广播 → 所有卡
 
-        for k, name in enumerate(nodes):
-            x = xs[k]
-            if name == "CH":
-                color = CH_COLOR.get(ch, "#e2e8f0")
-                peak = (hw.tensor_peak.get("bf16", 0) if ch == "tensor"
-                        else hw.vector_peak.get("bf16", 0))
-                t1 = ch
-                t2 = f"{peak * g['eff'] / 1e12:.0f}T · {_fm(g['tc'])}"
-            else:
-                info = g["lvl"].get(name, {"traffic": 0.0, "time": 0.0, "bw": 0})
-                color = LV_COLOR.get(name, "#e2e8f0")
-                bwv = info["bw"]
-                t1 = f"{LV_TITLE.get(name, name)}  {bwv / 1e12:g}TB/s"
-                # 倍数 = 该级流量 / 工作集流量：
-                #   非 GEMM：供数层 ×1、中间层 ×2（一收一发）
-                #   GEMM：L2/L1 因分块重排可达 ×数十（A 每个 N 块重读、B 每个 M 块重读）
-                ws = (g["rd"] + g["wr"]) or 1.0
-                mult_v = info["traffic"] / ws
-                mark = f"×{mult_v:.0f} "
-                t2 = f"{mark}{_fb(info['traffic'])} · {_fm(info['time'])}"
+            # -- 源节点1：本卡 LPDDR（上） --
+            sy1 = yc + 0.55
             ax.add_patch(mpatches.FancyBboxPatch(
-                (x - NW / 2, yc - NH / 2), NW, NH,
-                boxstyle="round,pad=0.02,rounding_size=0.12",
-                facecolor=color, edgecolor="#334155", linewidth=1.0, zorder=3))
-            ax.text(x, yc + 0.14, t1, ha="center", va="center", fontsize=6.4,
+                (x1 - NW / 2, sy1 - 0.45), NW, 0.9,
+                boxstyle="round,pad=0.03,rounding_size=0.12",
+                facecolor="#bfdbfe", edgecolor="#334155", lw=1.2, zorder=3))
+            ax.text(x1, sy1 + 0.18, "本卡 LPDDR", ha="center",
+                    va="center", fontsize=7.0, fontweight="bold",
                     color="#0f172a", zorder=4)
-            ax.text(x, yc - 0.16, t2, ha="center", va="center", fontsize=5.9,
-                    color="#334155", zorder=4)
+            ax.text(x1, sy1 - 0.12, f"{_fb(g['rd'])}", ha="center",
+                    va="center", fontsize=5.5, color="#334155", zorder=4)
 
-        # ---- 逐跳双向：读（→ 深色，上方）与写回（← 橙色虚线，下方）----
-        # 每一跳都画两个方向：数据上去算（读），算完原路搬回来（写）。
-        # 中间层因此一收一发 = 2× 流量，与节点上的 2× 标注一致。
-        for k in range(cnt - 1):
-            xa, xb = xs[k] + NW / 2 + 0.5, xs[k + 1] - NW / 2 - 0.5
-            mid = (xs[k] + xs[k + 1]) / 2
-            # 该跳流入下一级的字节（GEMM 分块重排后 L2/L1 跳远大于 DRAM 跳）
-            nxt = nodes[k + 1]
-            if nxt == "CH":
-                wire = g["lvl"].get(nodes[k], {}).get("traffic", g["rd"])
-            else:
-                wire = g["lvl"].get(nxt, {}).get("traffic", g["rd"])
-            # 读方向（→）
+            # -- 源节点2：其他卡（下，虚线） --
+            sy2 = yc - 0.55
+            ax.add_patch(mpatches.FancyBboxPatch(
+                (x1 - NW / 2, sy2 - 0.45), NW, 0.9,
+                boxstyle="round,pad=0.03,rounding_size=0.12",
+                facecolor="#e0e7ff", edgecolor="#6366f1", lw=1.5,
+                linestyle=(0, (4, 2)), zorder=3))
+            ax.text(x1, sy2 + 0.18, "其他卡", ha="center",
+                    va="center", fontsize=7.0, fontweight="bold",
+                    color="#3730a3", zorder=4)
+            ax.text(x1, sy2 - 0.12, f"链路 {hw.link_bw_per_dir * hw.link_count / 1e9:.0f}GB/s",
+                    ha="center", va="center", fontsize=5.5, color="#6366f1", zorder=4)
+
+            # -- 节点3：Vector（归约，分布式） --
+            ax.add_patch(mpatches.FancyBboxPatch(
+                (x2 - NW / 2, yc - NH / 2), NW, NH,
+                boxstyle="round,pad=0.04,rounding_size=0.15",
+                facecolor="#f9a8d4", edgecolor="#334155", lw=1.2, zorder=3))
+            ax.text(x2, yc + 0.28, "Vector", ha="center",
+                    va="center", fontsize=7.5, fontweight="bold",
+                    color="#0f172a", zorder=4)
+            n_cards = hw.device_count // max(run.dp, 1)
+            ax.text(x2, yc - 0.12, f"归约·每卡 1/{n_cards} 块(分布式)", ha="center",
+                    va="center", fontsize=5.5, color="#334155", zorder=4)
+
+            # -- 节点4：本卡 LPDDR（结果写回） --
+            ax.add_patch(mpatches.FancyBboxPatch(
+                (x3 - NW / 2, yc - NH / 2), NW, NH,
+                boxstyle="round,pad=0.04,rounding_size=0.15",
+                facecolor="#bfdbfe", edgecolor="#334155", lw=1.2, zorder=3))
+            ax.text(x3, yc + 0.28, "本卡 LPDDR", ha="center",
+                    va="center", fontsize=7.0, fontweight="bold",
+                    color="#0f172a", zorder=4)
+            ax.text(x3, yc - 0.12, "结果写回", ha="center",
+                    va="center", fontsize=5.8, color="#334155", zorder=4)
+
+            # -- 节点5：链路广播（回所有卡） --
+            ax.add_patch(mpatches.FancyBboxPatch(
+                (x4 - NW / 2, yc - NH / 2), NW, NH,
+                boxstyle="round,pad=0.04,rounding_size=0.15",
+                facecolor="#e0e7ff", edgecolor="#6366f1", lw=1.5,
+                linestyle=(0, (4, 2)), zorder=3))
+            ax.text(x4, yc + 0.28, "→ 所有卡", ha="center",
+                    va="center", fontsize=7.0, fontweight="bold",
+                    color="#3730a3", zorder=4)
+            ax.text(x4, yc - 0.12, "广播", ha="center",
+                    va="center", fontsize=5.8, color="#6366f1", zorder=4)
+
+            # -- 箭头 --
+            # 本卡LPDDR → Vector
             ax.add_patch(FancyArrowPatch(
-                (xa, yc + 0.14), (xb, yc + 0.14),
-                arrowstyle="-|>", mutation_scale=11, color="#334155",
-                linewidth=1.4, zorder=2))
-            ax.text(mid, yc + 0.27, _fb(wire), ha="center",
-                    va="bottom", fontsize=5.2, color="#334155")
-            # 写回方向（←，逐级反向，跳过任何一级都不行）
-            if g["wr"] > 0:
-                ax.add_patch(FancyArrowPatch(
-                    (xb, yc - 0.14), (xa, yc - 0.14),
-                    arrowstyle="-|>", mutation_scale=11, color="#b45309",
-                    linewidth=1.3, linestyle=(0, (3, 2)), zorder=2))
-                ax.text(mid, yc - 0.27, f"写 {_fb(g['wr'])}", ha="center",
-                        va="top", fontsize=5.2, color="#b45309")
+                (x1 + NW / 2 + 0.5, sy1),
+                (x2 - NW / 2 - 0.5, yc + 0.25),
+                arrowstyle="-|>", mutation_scale=12,
+                color="#3b82f6", lw=1.4, zorder=2.5))
+            # 其他卡 → Vector
+            ax.add_patch(FancyArrowPatch(
+                (x1 + NW / 2 + 0.5, sy2),
+                (x2 - NW / 2 - 0.5, yc - 0.25),
+                arrowstyle="-|>", mutation_scale=12,
+                color="#6366f1", lw=1.4, zorder=2.5))
+            # Vector → 本卡LPDDR(结果)
+            ax.add_patch(FancyArrowPatch(
+                (x2 + NW / 2 + 0.5, yc),
+                (x3 - NW / 2 - 0.5, yc),
+                arrowstyle="-|>", mutation_scale=12,
+                color="#f9a8d4", lw=1.4, zorder=2.5))
+            # 本卡LPDDR → 链路广播
+            ax.add_patch(FancyArrowPatch(
+                (x3 + NW / 2 + 0.5, yc),
+                (x4 - NW / 2 - 0.5, yc),
+                arrowstyle="-|>", mutation_scale=12,
+                color="#6366f1", lw=1.4, zorder=2.5))
 
-        # ---- 右：结论 ----
-        ax.add_patch(mpatches.FancyBboxPatch(
-            (X_VERDICT - NW / 2, yc - NH / 2), NW, NH,
-            boxstyle="round,pad=0.02,rounding_size=0.12",
-            facecolor=BOUND_COLOR.get(bd, "#e2e8f0"), edgecolor="#0f172a",
-            linewidth=1.6, zorder=3))
-        vt = BOUND_TEXT.get(bd, "#0f172a")
-        ax.text(X_VERDICT, yc + 0.20, BOUND_LABEL.get(bd, bd), ha="center",
-                va="center", fontsize=6.8, fontweight="bold", color=vt, zorder=4)
-        if mixed:
-            gtot = g["t"] or 1.0
-            parts = []
-            for bk, bt in sorted(g["bw_t"].items(), key=lambda kv: -kv[1]):
-                if bt / gtot >= 0.01:
-                    mark = {"compute": "算力", "memory": "访存", "comm": "通信"}.get(bk, bk)
-                    parts.append(f"{mark} {bt / gtot * 100:.0f}%")
-            ax.text(X_VERDICT, yc - 0.02, " / ".join(parts), ha="center", va="center",
-                    fontsize=5.5, color=vt, zorder=4)
-            ax.text(X_VERDICT, yc - 0.26, _fm(g["t"]), ha="center", va="center",
-                    fontsize=6.2, color=vt, zorder=4)
         else:
-            ax.text(X_VERDICT, yc - 0.16, _fm(g["t"]), ha="center", va="center",
-                    fontsize=6.2, color=vt, zorder=4)
+            # 计算类：画各源 → 计算单元（多源垂直堆叠，箭头平行）
+            src_list = srcs_str.split("+")
+            n_srcs = len(src_list)
+            # 垂直间距：多源时上下分开，单源居中
+            src_dy = 1.05 if n_srcs > 1 else 0.0
+            for k, src in enumerate(src_list):
+                # 垂直排列：偶数在上，奇数在下
+                sy_off = src_dy if k % 2 == 0 else -src_dy
+                sx = X_SRC_BASE + 10  # 所有源同一 x
+                sy = yc + sy_off
+                st = BOX.get(src, {"color": "#e2e8f0", "label": src, "sub": ""})
+
+                # 从实际 path 取该源的流量
+                det_traffic = 0.0
+                det_bw = 0.0
+                for nm, bw, lt, tv in g["path"]:
+                    cls = ("HBF" if nm.startswith("L3:hbf") else
+                           "LPDDR" if nm.startswith("L3:lpddr") else "L1")
+                    if cls == src:
+                        det_traffic += lt
+                        det_bw = max(det_bw, bw)
+
+                # 源节点（高度压缩以适应堆叠）
+                box_h = NH * 0.8 if n_srcs > 1 else NH
+                ax.add_patch(mpatches.FancyBboxPatch(
+                    (sx - NW / 2, sy - box_h / 2), NW, box_h,
+                    boxstyle="round,pad=0.03,rounding_size=0.12",
+                    facecolor=st["color"], edgecolor="#334155", lw=1.2, zorder=3))
+                ax.text(sx, sy + 0.18, st["label"], ha="center",
+                        va="center", fontsize=7.5, fontweight="bold",
+                        color="#0f172a", zorder=4)
+                sub_parts = []
+                if det_bw > 0:
+                    sub_parts.append(f"{det_bw/1e12:.1f}TB/s" if det_bw >= 1e12
+                                     else f"{det_bw/1e9:.0f}GB/s")
+                if det_traffic > 0:
+                    sub_parts.append(_fb(det_traffic))
+                ax.text(sx, sy - 0.12, " · ".join(sub_parts), ha="center",
+                        va="center", fontsize=5.5, color="#334155", zorder=4)
+
+                # 箭头：源 → 计算（水平右指，不穿越其他源）
+                arrow_color = {"HBF": "#f59e0b", "LPDDR": "#3b82f6",
+                               "L1": "#22c55e"}.get(src, "#64748b")
+                # 多源时箭头稍微汇聚到计算单元
+                target_y = yc if n_srcs == 1 else yc + (0.3 if k % 2 == 0 else -0.3)
+                ax.add_patch(FancyArrowPatch(
+                    (sx + NW / 2 + 0.5, sy),
+                    (X_SINK - NW / 2 - 0.5, target_y),
+                    arrowstyle="-|>", mutation_scale=13,
+                    color=arrow_color, lw=1.5, zorder=2.5))
+
+            # 计算单元节点
+            ch = g["ch"] if g["ch"] != "—" else "comm"
+            sn = BOX.get(ch, {"color": "#e2e8f0", "label": ch, "sub": ""})
+            ax.add_patch(mpatches.FancyBboxPatch(
+                (X_SINK - NW / 2, yc - NH / 2), NW, NH,
+                boxstyle="round,pad=0.04,rounding_size=0.15",
+                facecolor=sn["color"], edgecolor="#334155", lw=1.2, zorder=3))
+            ax.text(X_SINK, yc + 0.28, sn["label"], ha="center",
+                    va="center", fontsize=8, fontweight="bold", color="#0f172a", zorder=4)
+            # 计算耗时 + 并行标注（本卡算多少）
+            par = g.get("par_note", "")
+            par_tag = ""
+            if "tp÷" in par:
+                par_tag = f"本卡 1/{run.tp}"
+            elif "ep÷" in par:
+                par_tag = f"本卡 E/{run.ep}"
+            elif "dp÷" in par:
+                par_tag = f"副本 1/{run.dp}"
+            elif "SP÷" in par:
+                par_tag = "全量(复制)"
+            sub_parts = []
+            if g["tc"] > 0:
+                sub_parts.append(_fm(g["tc"]))
+            if par_tag:
+                sub_parts.append(par_tag)
+            if sub_parts:
+                ax.text(X_SINK, yc - 0.15, " · ".join(sub_parts), ha="center",
+                        va="center", fontsize=5.8, color="#334155", zorder=4)
+
+        # ---- 瓶颈 + 耗时 ----
+        bd = g["bound"]
+        bc = BOUND_COLOR.get(bd, "#e2e8f0")
+        bt = BOUND_TEXT.get(bd, "#0f172a")
+        bd_label = {"compute": "算力", "memory": "访存", "comm": "通信"}.get(bd, bd)
+        ax.add_patch(mpatches.FancyBboxPatch(
+            (X_BOUND - 7, yc - 0.35), 14, 0.7,
+            boxstyle="round,pad=0.03,rounding_size=0.1",
+            facecolor=bc, edgecolor=bt, lw=1.2, zorder=3))
+        ax.text(X_BOUND, yc, bd_label, ha="center", va="center",
+                fontsize=7.5, fontweight="bold", color=bt, zorder=4)
+
+        ax.text(X_TIME, yc, _fm(g["t"]), ha="center", va="center",
+                fontsize=7.0, color="#0f172a", zorder=4)
+
+        # ---- 通路说明（右侧文字） ----
+        desc = _lane_desc(name, srcs_str)
+        ax.text(X_DESC, yc, desc, ha="left", va="center",
+                fontsize=6.0, color="#475569", zorder=4)
+
+        # 分隔线
+        if i < n - 1:
+            ax.plot([0, 200], [yc - lh / 2] * 2,
+                    color="#e2e8f0", lw=0.5, zorder=1)
 
     # ---- 标题 ----
-    ax.text(79, n * 1.75 + 2.52,
-            f"{res['model'].name} · 数据流转（{phase}）· {n} 条路径",
-            ha="center", va="center", fontsize=13.5, fontweight="bold",
+    ax.text(100, fig_h - 0.3,
+            f"{spec.name} · 逐算子数据通路（{phase}）· {n} 个算子",
+            ha="center", va="center", fontsize=13, fontweight="bold",
             color="#0f172a")
-    ax.text(79, n * 1.75 + 2.30,
-            f"总耗时 {total_t * 1e3:,.2f} ms　│　"
-            f"按「层级链+计算单元」分行　上箭头=该跳字节数　下橙箭头=写回(←)　"
-            f"节点×N=级流量/工作集（GEMM 分块重排使 L2/L1 达 ×数十）",
-            ha="center", va="center", fontsize=7.6, color="#475569")
+    ax.text(100, fig_h - 0.8,
+            f"总耗时 {_fm(total_t)}  ·  每行 = 一个算子：数据源 →（通路）→ 计算单元  ·  "
+            f"箭头颜色 = 源介质  ·  右列 = 通路说明",
+            ha="center", va="center", fontsize=8.0, color="#475569")
+
+    # ---- 底部：通路规则 ----
+    ax.text(100, 0.6,
+            "通路规则：本地激活（分片区算子）→ L1  ·  跨卡/全量激活 → LPDDR 直达  ·  "
+            "权重放得下 → L1 暂存  ·  放不下 → HBF 直达  ·  通信 → 链路",
+            ha="center", va="center", fontsize=7.0, color="#94a3b8", style="italic")
 
     fig.tight_layout()
-    fig.savefig(path, dpi=165, bbox_inches="tight", facecolor="white")
+    fig.savefig(path, dpi=170, bbox_inches="tight", facecolor="white")
     plt.close(fig)
     return path

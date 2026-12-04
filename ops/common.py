@@ -348,25 +348,38 @@ def _is_dense_mlp(ctx: OpCtx) -> bool:
 
 
 @op("allreduce", family="common",
-    doc="（已弃用）旧 TP 流程的层间 allreduce——已被 rs+ag+a2a 流程替代",
-    when=lambda c: False)
+    doc="层尾 allreduce（AllReduceEP 布局：块尾一次归约）",
+    when=lambda c: c.tp > 1 and c.parallel_mode != "dispatch")
 def _allreduce(ctx: OpCtx):
+    """层尾 allreduce = 归约计算 + gather/scatter 搬运（复合操作）
+
+    flops：分布式归约——每卡做 (N-1)·data/N 个元素加法（N = tp），
+           在 vector core 上执行（逐元素加法）
+    bytes：全量数据体 2·M·d（ring 语义：收+发各一份），每卡量由 sharding 推导
+    path：LINK（ring 等效搬运道）+ LPDDR（读出/写回中转）
+    """
     d = ctx.get("hidden_size")
-    return OpShape("allreduce", ctx.phase, 0.0, 2 * ctx.m * d * ctx.W,
-                   layer=ctx.layer, note="已由 reduce_scatter + all_gather 替代")
+    N = ctx.tp
+    data = 2 * ctx.m * d * ctx.W
+    # 归约计算：每卡 (N-1)/N 份数据 × 加 N-1 次 → (N-1)²·data/(N·W) 个元素加法
+    # 每个 2 FLOPs，总计 2·(N-1)²·data/(N·W)
+    reduce_flops = 2.0 * (N - 1) * data / N / ctx.W if N > 1 else 0.0
+    return OpShape("allreduce", ctx.phase, reduce_flops, data,
+                   layer=ctx.layer, note="层尾归约（AllReduceEP）")
 
 
 @op("all2all", family="common",
     doc="EP 专家路由 all-to-all（dispatch + combine 两趟）",
-    when=lambda c: (c.get("ep", default=1) or 1) > 1 and not _is_dense_mlp(c),
+    when=lambda c: (c.get("ep", default=1) or 1) > 1
+                   and c.parallel_mode == "dispatch"
+                   and not _is_dense_mlp(c),
     needs=("moe.num_experts_per_tok",))
 def _all2all(ctx: OpCtx):
     """MoE 层的专家分发/汇合（全量视角的数据体）
 
-    dispatch：M·k 个 token-expert 对各携带 d（激活）发往专家所在卡
-    combine：专家结果（d）送回 token 所在卡 —— 两趟，总流量 2·M·k·d
-    每卡通信量 = 全量 ÷dp ÷tp ×(ep-1)/ep（sharding 层推导：
-    本卡分片 M/dp/tp 的 k 个对 × 远端比例 (ep-1)/ep）
+    dispatch：M·k 个 token-expert 对各携带 d 发往专家所在卡
+    combine：专家结果送回 token 所在卡 —— 两趟，总流量 2·M·k·d
+    每卡通信量由 sharding._COMM 推导（dispatch 模式）
     """
     d = ctx.get("hidden_size")
     k = ctx.get("moe", "num_experts_per_tok")
@@ -376,10 +389,9 @@ def _all2all(ctx: OpCtx):
 
 
 @op("all_gather", family="common", doc="SP: 分片→全量（attention 前全拼回）",
-    when=lambda c: c.tp > 1)
+    when=lambda c: c.tp > 1 and c.parallel_mode == "dispatch")
 def _all_gather(ctx: OpCtx):
-    """全量视角：被聚合的数据体 M·d。
-    每卡接收 (tp-1)/tp 份 —— 由 sharding 层缩放。"""
+    """全量视角：被聚合的数据体 M·d。每卡接收 (tp-1)/tp 份。"""
     d = ctx.get("hidden_size")
     b = ctx.m * d * ctx.W
     rows = [OpShape("all_gather", ctx.phase, 0.0, b,
@@ -391,10 +403,9 @@ def _all_gather(ctx: OpCtx):
 
 
 @op("reduce_scatter", family="common", doc="SP: 归约+分片（attention 后）",
-    when=lambda c: c.tp > 1)
+    when=lambda c: c.tp > 1 and c.parallel_mode == "dispatch")
 def _reduce_scatter(ctx: OpCtx):
-    """全量视角：被归约散射的数据体 M·d。
-    每卡发送 (tp-1)/tp 份 —— 由 sharding 层缩放。"""
+    """全量视角：被归约散射的数据体 M·d。每卡发送 (tp-1)/tp 份。"""
     d = ctx.get("hidden_size")
     b = ctx.m * d * ctx.W
     rows = [OpShape("reduce_scatter", ctx.phase, 0.0, b,
