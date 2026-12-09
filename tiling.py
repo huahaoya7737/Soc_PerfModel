@@ -52,7 +52,7 @@ from pathlib import Path
 from typing import Any
 
 from hw_model import HwInfo, MemLevel, LPDDR_CACHE_HIT_RATE
-from mapping import ORDERS, operand_plan
+from mapping import ORDERS, b_l2_reads, operand_plan
 
 # 模型代数——进硬件指纹（代价公式变了缓存自动失效）
 MODEL_VERSION = "3-looporder-delta"
@@ -330,7 +330,6 @@ def _evaluate(hw: HwInfo, M: int, N: int, K: int,
     # L2 读流量：无多播——每核各自的 L2→L1（N_s=1 时 16 核读同一份 → 16×）
     b_l2_card = n_cores * b_core * plan.b_mult
     # HBF 条带读取次数（mapping.b_l2_reads：n_B 单块或全 B 驻留 → 1）
-    from mapping import b_l2_reads
     reads = 1 if b_card <= l2_cap / 2 else b_l2_reads(M_pc, N_pc, M_b, N_b)
     b_hbf_card = b_card * reads
 
