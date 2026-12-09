@@ -512,8 +512,11 @@ def vector_tile(hw: HwInfo, n_elements: int, flops_per_element: float,
     t_compute = per_core_flops / vec_peak if vec_peak > 0 else 0.0
     t_transfer = lpddr_eff_lat + per_core_bytes / (lpddr_bw / n_cores) if lpddr_bw > 0 else 0
 
-    # double buffer
-    t_fill = t_transfer  # 首次填充
+    # double buffer：fill 只是首个 L1 缓冲块的串行填充（不是整个搬运），
+    # 其余搬运与计算重叠（steady = max）。修复早期"fill=整个搬运"的双计。
+    _, l1_cap = _l1_params(hw, n_cores)
+    chunk = min(per_core_bytes, (l1_cap / 2) if l1_cap > 0 else per_core_bytes)
+    t_fill = lpddr_eff_lat + chunk / (lpddr_bw / n_cores) if lpddr_bw > 0 else 0
     t_total = t_fill + max(t_compute, t_transfer)
 
     if t_compute >= t_transfer:
@@ -525,7 +528,7 @@ def vector_tile(hw: HwInfo, n_elements: int, flops_per_element: float,
     implied = t_ideal / t_total if t_total > 0 else 1.0
 
     return {
-        "total_time": t_total, "t_fill": t_transfer,
+        "total_time": t_total, "t_fill": t_fill,
         "t_steady": max(t_compute, t_transfer),
         "t_compute": t_compute, "t_transfer": t_transfer,
         "t_compute_actual": t_compute,
