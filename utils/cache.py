@@ -33,7 +33,7 @@ from typing import Callable
 # 生成器版本：图的画法/结构有变化时递增，强制所有缓存失效。
 # 规则：改动了 utils/dataflow.py 的绘制逻辑，必须 +1，
 #       否则旧图会被误判为"版本未变"而继续复用。
-GENERATOR_VERSION = "98"
+GENERATOR_VERSION = "99"
 
 MANIFEST_NAME = "manifest.json"
 

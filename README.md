@@ -37,7 +37,8 @@ python analyzer.py -m config/model/<模型>.yaml -a config/hardware.yaml \
 perfmodel/                     （仓库内容 = 纯代码 + 溯源存档）
 ├── analyzer.py       主入口（三件套 → TTFT/TPOT + 逐算子分解）
 ├── hw_model.py       硬件派生（峰值/分级存储/延迟/AllReduce/link_level）
-├── tiling.py         ★ v2 tile 调度层（搜索最优 L1/L2 tile 配置，效率涌现）
+├── mapping.py        ★ v3 Timeloop 式 delta 层（loop nest + 点集差 + 交叉验证）
+├── tiling.py         ★ v3 tile 调度层（循环顺序搜索 + 三级层次 + 逐级代价）
 ├── sharding.py       并行切分策略层（tp/dp/ep → 单卡视角；独立于算子公式）
 │
 ├── config/           三件套配置（模型/硬件/运行时）
@@ -101,14 +102,15 @@ DEEPSEEK.md           算例文档（逐算子实算数值，内部）
   bytes_weights, bytes_write, gemm, bytes_kv_cache, note)`
 - 新算子名必须同时登记：`stages.py · STAGE_OF`（数据阶段）+
   `deps.py · CONSUMES`（DAG 边，执行图和通路图用）——漏了导入即报错
-- GEMM 走 tile 搜索（给 `gemm=(M,N,K)` → tiling.py 搜索最优配置，效率从流水线涌现）
+- GEMM 走 tile 搜索（给 `gemm=(M,N,K)` → tiling.py 搜索最优配置——
+  含循环顺序与三级切分；效率从逐级代价涌现）
 
 ### 想改硬件（新介质/新层级/新拓扑）
 
 - 配置 → `config/hardware.yaml`：L3 加 `role`（weights/activations）、
   各级加 `latency`、互联加 `data_path`
-- 解析 → `hw_model.py · load_hardware`（`MemLevel` 字段）；分流逻辑在
-  `memory_path`（role 分流 + L1 ×2 + latency）
+- 解析 → `hw_model.py · load_hardware`（`MemLevel` 字段）；互联拓扑
+  （HBF→L2→L1 / LPDDR→L1 直达）在 `tiling.py` 的代价模型里体现
 - 阶段开关 → `hw_model.py` 顶部 `STAGE_*`（L2/L3-cache 屏蔽、串行/重叠口径）
 
 ### 想改并行策略
@@ -199,8 +201,8 @@ decode 只有 **2 条路径**：`LPDDR → L1 → 计算`（~97%，访存受限�
 完整走一遍「写入（沿链向下）→ 读出（沿链向上）」。本模型按算子独立计算（不建模
 生产者-消费者驻留复用），与"不含算子融合收益"的已知边界一致。
 
-**所有数据来自实际计算**（`memory_path` + `eval_op` 的 resident / channel / bound /
-bytes_read / bytes_write），换硬件、换模型、换 batch 都会自动重排。
+**所有数据来自实际计算**（`eval_op` / `vector_tile` / tile 搜索的 resident /
+channel / bound / bytes_read / bytes_write），换硬件、换模型、换 batch 都会自动重排。
 
 ### ③ 多介质 Roofline 图
 
@@ -223,18 +225,21 @@ bytes_read / bytes_write），换硬件、换模型、换 batch 都会自动重�
 Markdown 报告：硬件派生信息、参数量与显存需求、TTFT/TPOT、逐算子分解、
 启用算子报告（核对用），末尾附产物路径。
 
-### ⑤ tile 搜索结果
+### ⑤ tile 搜索缓存
 
-`artifacts/tile/<model>_tile.json`——每个唯一 GEMM 形状的最优 tile 配置：
+`.cache/tile/tile_search.json`——每个唯一 GEMM 形状的最优配置
+（跨运行复用；硬件指纹 + 模型代数任一变化自动失效重搜）：
 
 ```json
 {
   "gemm": [M, N, K],
   "l1_tile": [M_t, N_t, K_t],
   "l2_block": [M_b, N_b],
-  "partition": "row",
+  "spatial": [M_s, N_s],
+  "order": "mnk",
   "total_time_s": 0.077,
   "bottleneck": "compute",
+  "level_times": {"compute": 0.077, "L1": 0.02, "L2": 0.01, ...},
   "implied_eff": 1.0
 }
 ```
@@ -303,24 +308,44 @@ TTFT = Σ t_op (prefill)      TPOT = Σ t_op (decode, KV 位置取 S + So/2 + 1)
 
 恒等式：计算 + 访存 + 通信 = Σ t_op（逐行严格分解，不是估算）。
 
-**v2 tile 搜索（替代大/小 GEMM 判定）**：`tiling.py` 统一维护
+**v3 tile 搜索（三层递进：闭式 → 循环顺序 → delta）**：`tiling.py` + `mapping.py`
 
 ```
-搜索空间：L1 tile [M_t,N_t,K_t] × L2 block [M_b,N_b] × 调度序
-评估：流水线 = t_fill + n_steps × max(t_compute, t_transfer)
-输出：最优配置 + 涌现效率 + 瓶颈（compute/L1/L2）
+搜索空间：L1 tile [M_t,N_t,K_t] × L2 block [M_b,N_b] × 空间分配 [M_s,N_s]
+          × 循环顺序 order ∈ {mnk, mkn, nkm, kmn, knm}
+评估：    t_total = t_fill + max(t_compute, t_L1, t_L2, t_HBF, t_LPDDR)
+输出：    最优配置 + 涌现效率 + 瓶颈（compute/L1/L2/HBF/LPDDR）
+
+流量乘数（A×a_mult / B×b_mult / C 往返）来自 mapping.operand_plan 闭式，
+其正确性由 mapping.cross_validate() 的全模拟点集差（delta）验证——
+264 组（5 种顺序 × 11 形状 × 容量旗标组合）逐字节相等，analyzer
+每次运行自检，不一致直接报错。
+```
+
+循环顺序（permutation——Timeloop mapspace 的核心自由度，l2 层 tile 循环的排列）：
+
+```
+mnk（K-inner）  C 驻留 L1——A×Q 重读、B×P 重读、C 只写一次（OS dataflow）
+mkn（K-middle） A 驻留——n 最内，A 只按 n_B 块界重读；C 部分和按 k 往返
+nkm/knm（B 驻留）m_b 最内，B tile 跨 m_b 驻留、按 m_B 块界重取
+kmn（K-outer）  A 驻留 + B 条带（K_t×N_b）驻留（容量条件）
+
+当前所有 prefill 大 GEMM 收敛到 mnk + 大 tile（与真实 kernel 的
+输出驻留选择一致）；小 N 算子 LPDDR 受限（A 重读经 on-die cache 80% 吸收）
 ```
 
 GEMM 算子的所有可能路径：
-  M ≥ 阵列 M 维（16）→ tile 搜索（L1 tile × L2 block × 分配策略 row/col）
+  M ≥ 阵列 M 维（16）→ tile 搜索（含循环顺序）
   M < 阵列 M 维      → GEMV 快速路径（走 vector 单元，不走脉动阵列）
 
-旧口径（大/小 GEMM 判定 + eff 表）已废弃。
+旧口径（大/小 GEMM 判定 + eff 表；v2 的 row/col 二分空间）已废弃。
 
 **已知边界（本阶段屏蔽——config 完整保留，屏蔽在 `hw_model` 的阶段开关）**：
 - `STAGE_IGNORE_L2 = False`：v2 启用 L2——tile 调度层（block 缓存 + 带宽分配）
 - `STAGE_IGNORE_L3_CACHE`：L3 的 `with_cache` 语义不建模（缓存命中）
-- 不建模 L2 容量逐出重读、算子融合
+- L2 无多播：N_s=1（行切）时 16 核读同一份 B 按 16× 计 L2 流量（保守）
+- LPDDR on-die cache 按 config 的 80% 命中吸收重读（DRAM 侧）；链路侧假定 ≥ DRAM
+- 不建模算子融合、核间动态负载均衡
 - 各级访问延迟按固定值（latency 字段，估计值待确认）
 - 通信走 ring 公式（allreduce 链路与 L3 中转取 max）
 

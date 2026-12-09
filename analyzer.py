@@ -137,7 +137,7 @@ def eval_op(op, hw: HwInfo, mat_flops: float, vec_flops: float,
             # 实际 DRAM 流量（tile 管线的输出——考虑 L2 命中/复用）
             dram_tr = getattr(tile_result.best, 'dram_traffic', 0) * scale
             return _row(op, t_compute=tc, t_memory=tm, bound=bound,
-                        resident=f"L1[{tile_result.best.M_t},{tile_result.best.N_t},{tile_result.best.K_t}] L2[{tile_result.best.M_b},{tile_result.best.N_b}] sp[{tile_result.best.M_s}x{tile_result.best.N_s}] {bn}",
+                        resident=f"L1[{tile_result.best.M_t},{tile_result.best.N_t},{tile_result.best.K_t}] L2[{tile_result.best.M_b},{tile_result.best.N_b}] sp[{tile_result.best.M_s}x{tile_result.best.N_s}] {getattr(tile_result.best, 'order', '')} {bn}",
                         time_s=t_pipeline, bw=0.0, eff=eff, channel=channel,
                         data_path=dp, dram_traffic=dram_tr)
         else:
@@ -160,7 +160,7 @@ def eval_op(op, hw: HwInfo, mat_flops: float, vec_flops: float,
             tm = vt.get("t_memory_actual", 0.0)
             bound = "compute" if bn == "compute" else "memory"
             l2_h = vt.get("l2_hit", 0.0)
-            dp = f"LPDDR→L2({l2_h:.0%}命中)→L1→vector"
+            dp = f"LPDDR→L1(直达)→vector"
             return _row(op, t_compute=tc, t_memory=tm, bound=bound,
                         resident=f"vector_pipeline {bn}",
                         time_s=t_pipeline, bw=0.0, eff=eff, channel=channel,
@@ -180,12 +180,14 @@ def eval_op(op, hw: HwInfo, mat_flops: float, vec_flops: float,
 def _derive_data_path(op, best) -> str:
     """从 tile/GEMV 的实际计算结果推导数据路径（非硬编码）
 
-    读取 tile 搜索的瓶颈、分区策略、L2 命中率——这些是
+    读取 tile 搜索的瓶颈、循环顺序、L2 命中率——这些是
     实际计算的输出，后续管线改了这里自动跟着变。
     """
     bn = getattr(best, 'bottleneck', 'compute')
     l2_hit = getattr(best, 'l2_hit_rate', 0.0)
+    order = getattr(best, 'order', '')
     partition = getattr(best, 'partition', '')
+    odesc = f"[{order}]" if order else ""
     has_weights = (getattr(op, 'bytes_weights', 0) or 0) > 0
 
     if partition == 'gemv':
@@ -200,8 +202,8 @@ def _derive_data_path(op, best) -> str:
     # GEMM tile（M ≥ 16，prefill）
     # 互联：B(权重) HBF→L2→L1；A(激活) LPDDR→L1 直达
     if bn == 'compute':
-        return f"HBF→L2({l2_hit:.0%})→L1 + LPDDR→L1→计算主导"
-    return f"HBF→L2({l2_hit:.0%})→L1 + LPDDR→L1→瓶颈:{bn}"
+        return f"HBF→L2({l2_hit:.0%})→L1 + LPDDR→L1→计算主导{odesc}"
+    return f"HBF→L2({l2_hit:.0%})→L1 + LPDDR→L1→瓶颈:{bn}{odesc}"
 
 
 def _row(op, t_compute, t_memory, bound, resident, time_s, bw, eff=1.0,
@@ -222,6 +224,11 @@ def _row(op, t_compute, t_memory, bound, resident, time_s, bw, eff=1.0,
 # 汇总
 # ---------------------------------------------------------------------------
 def analyze(model_path, hw_path, cfg_path) -> dict:
+    # 三层递进第 3 层的自检：闭式乘数 == 全模拟点集差（逐字节相等才继续）
+    from mapping import cross_validate as _cv
+    if _cv(verbose=False):
+        raise RuntimeError("mapping.cross_validate 失败：闭式与 delta 全模拟不一致")
+
     spec = load_model_spec(model_path)
     run = load_run(cfg_path)
     hw = load_hardware(hw_path)
@@ -444,11 +451,14 @@ def print_report(res: dict) -> str:
         seen_g.add(r["op"])
         gemm_rows.append(r)
     if gemm_rows:
-        ap("## GEMM tile 配置（v2：tile 搜索涌现效率，无硬编码 eff）")
+        ap("## GEMM tile 配置（v3：循环顺序 + tile 搜索涌现效率，无硬编码 eff）")
         ap("")
-        ap(f"- M ≥ 阵列 M 维({hw.tensor_size[0]}) → tile 搜索（L1 tile × L2 block × 分配策略）")
+        ap(f"- M ≥ 阵列 M 维({hw.tensor_size[0]}) → tile 搜索"
+           f"（L1 tile × L2 block × 空间分配 × **循环顺序**）")
         ap(f"- M < 阵列 M 维({hw.tensor_size[0]}) → GEMV 快速路径（vector 单元，不走脉动阵列）")
-        ap("- wave 量化在 tile 管线内部处理（不是大/小 GEMM 分类）")
+        ap("- 循环顺序 = l2 层 tile 循环的排列（mnk=K-inner/C驻留 … knm），"
+           "决定 A/B/C 的驻留对象与部分和往返——乘数经 mapping.py 的"
+           "逐层 delta 全模拟交叉验证")
         ap("")
         # v2：tile 配置表（替代旧的大/小 GEMM wave 判定）
         ap("| op | (M, N, K) | L1 tile | 涌现效率 | 瓶颈 |")

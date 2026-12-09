@@ -6,11 +6,13 @@
 
 数据通路：读 eval_op 的 data_path（从 tile/GEMV/vector 实际计算结果推导）
 
-  v2 统一管线：GM(HBF/LPDDR) → L2(硬件cache) → L1(double buffer) → 计算单元
+  v3 管线（用户规定的互联拓扑）：
+    B(权重)：HBF → L2(硬件cache) → L1 → 计算单元
+    A/C(激活/输出)：LPDDR → L1 直达（不过 L2）
 
-  GEMM（M ≥ 阵列 M 维）→ tile 搜索 → HBF→L2→L1→tensor
+  GEMM（M ≥ 阵列 M 维）→ tile 搜索（含循环顺序）→ HBF→L2→L1 + LPDDR→L1→tensor
   GEMV（M < 阵列 M 维）→ vector 单元 → HBF→计算(L2 miss) 或 HBF→L2→L1→vector
-  向量算子（norm/softmax）→ LPDDR→L2→L1→vector
+  向量算子（norm/softmax）→ LPDDR→L1(直达)→vector
   通信（allreduce）→ LPDDR ↔ 链路
 """
 from __future__ import annotations
@@ -74,11 +76,12 @@ def _op_lane(r: dict) -> str:
                 return "HBF→计算(L2miss)"
             return "LPDDR→计算(L2miss)"
         if "L2" in dp:
-            if "HBF" in dp and "LPDDR" in dp:
-                return "HBF+LPDDR→L2→L1"
+            # B(权重) HBF→L2→L1；A/C(激活) LPDDR→L1 直达（不过 L2）
             if "HBF" in dp:
-                return "HBF→L2→L1"
+                return "HBF→L2→L1 + LPDDR→L1"
             return "LPDDR→L2→L1"
+        if "直达" in dp:
+            return "LPDDR→L1"
         return dp  # 直接用
 
     # fallback：无 data_path 时按旧分类
@@ -88,15 +91,17 @@ def _op_lane(r: dict) -> str:
 
 
 def _lane_desc(op_name: str, srcs: str) -> str:
-    """给通路一个人类可读的说明（v2 管线）"""
+    """给通路一个人类可读的说明（v3 管线）"""
     if "REMOTE" in srcs:
         return "ring归约：LPDDR→链路→各卡环传→LPDDR"
     if "HBF" in srcs and "L2" in srcs:
         if "LPDDR" in srcs:
-            return "GM(HBF权重+LPDDR激活)→L2 cache→L1 buffer→计算"
+            return "B: HBF→L2 cache→L1；A/C: LPDDR→L1 直达（不过 L2）"
         return "GM(HBF权重)→L2 cache→L1 buffer→计算"
     if "LPDDR" in srcs and "L2" in srcs:
         return "GM(LPDDR激活)→L2 cache→L1 buffer→vector"
+    if "LPDDR" in srcs:
+        return "LPDDR→L1 直达（不过 L2）→ vector"
     if srcs == "L1":
         if is_shard_op(op_name):
             return "本地小数据（L1 容量内）→ L1 直接取"
