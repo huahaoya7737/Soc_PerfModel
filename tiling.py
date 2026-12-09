@@ -12,7 +12,17 @@
   LPDDR(激活 A / 输出 C) → L1 直达（不过 L2；带 on-die cache 80%/30ns）
   spatial：L2 → 16 核（M_s×N_s 分 (M,N)），L1 → 阵列 1 对 1
 
-切分层次（Timeloop 语义：temporal 解决装不下，spatial 一对多分发）：
+切分层次（Timeloop 语义——temporal/spatial 是关于循环的两类分解，非维度属性）：
+  temporal = 容量驱动的分批：tile ≤ buffer 是【约束】，实际大小是【权衡】
+             （复用 / 流水线 fill vs 部分和往返 2·c·R）
+  spatial  = 扇出驱动的分发：含复制/多播（下行）与归约（上行）语义
+             ——切规约维 k 需 adder tree，本模型禁用
+  同一维度可两者兼有（m/n：核间 spatial + 块/ tile temporal；
+  k 纯 temporal 是禁用其 spatial 的结果，非天生）
+
+  边界一览：HBF→L2（1对1，仅 temporal）；L2→16×L1（1对16，双轴）；
+  LPDDR→16×L1（直达，双轴——spatial 继承同一 (M_s,N_s) 的投影）；
+  L1→阵列（1对1，仅 temporal）
   l3 块级  ：m_B (M_pc/M_b), n_B (N_pc/N_b)——顺序固定 m 外 n 内
   l2 tile 级：按 order 排列的 (m_b, n_b, k)——搜索维度
   l1/MAC   ：(M_t, N_t, K_t)——一步 = 一个 tile GEMM
