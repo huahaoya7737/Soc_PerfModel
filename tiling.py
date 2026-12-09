@@ -52,9 +52,9 @@ from mapping import ORDERS, ORDER_DESC, operand_plan
 MODEL_VERSION = "3-looporder-delta"
 
 # 搜索候选倍数（2 的幂——真实 kernel 的 tile 也都取 2 的幂）
-_M_MULTS = (1, 2, 4, 8, 16, 32)
-_K_MULTS = (1, 2, 4, 8, 16)
-_BLK_MULTS = (1, 2, 4, 8, 16, 32, 64)
+_TILE_MN_MULTS = (1, 2, 4, 8, 16, 32)   # M/N 共用（输出 tile 两个边对称，2 的幂到 32×）
+_TILE_K_MULTS = (1, 2, 4, 8, 16)          # K 专用（更小上界——k 跨度决定 A/B tile 字节与部分和粒度）
+_BLK_MULTS = (1, 2, 4, 8, 16, 32, 64)     # L2 块（M_b/N_b 倍数，两维共用）
 
 
 # ---------------------------------------------------------------------------
@@ -130,11 +130,11 @@ def _gen_l1_tiles(M: int, N: int, K: int,
     约束：tile 维度是阵列维度的整数倍；操作数 a+b+c ≤ L1容量/2（double buffer）
     """
     tiles = []
-    for m_mult in _M_MULTS:
+    for m_mult in _TILE_MN_MULTS:
         M_t = min(arr_m * m_mult, M)
-        for n_mult in _M_MULTS:
+        for n_mult in _TILE_MN_MULTS:
             N_t = min(arr_n * n_mult, N)
-            for k_mult in _K_MULTS:
+            for k_mult in _TILE_K_MULTS:
                 K_t = min(arr_k * k_mult, K)
                 a = M_t * K_t * Wa
                 b = K_t * N_t * Wb
