@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Any
 
 from hw_model import HwInfo, MemLevel, LPDDR_CACHE_HIT_RATE
-from mapping import ORDERS, ORDER_DESC, operand_plan
+from mapping import ORDERS, operand_plan
 
 # 模型代数——进硬件指纹（代价公式变了缓存自动失效）
 MODEL_VERSION = "3-looporder-delta"
@@ -378,12 +378,6 @@ def _evaluate(hw: HwInfo, M: int, N: int, K: int,
     t_compute_actual = t_compute
     t_memory_actual = max(0.0, t_total - t_compute_actual)
 
-    # 步数（供报告分解用）
-    mb = max(1, math.ceil(M_b / M_t))
-    nb = max(1, math.ceil(N_b / N_t))
-    kk = max(1, math.ceil(K / K_t))
-    total_steps = mb * nb * kk * max(1, math.ceil(M_pc / M_b)) * max(1, math.ceil(N_pc / N_b))
-
     # B 的 L2 命中率（L2 读请求中被条带驻留吸收的比例）
     l2_hit = 1.0 - (b_hbf_card / b_l2_card) if b_l2_card > 0 else 0.0
     l2_hit = min(1.0, max(0.0, l2_hit))
@@ -394,7 +388,7 @@ def _evaluate(hw: HwInfo, M: int, N: int, K: int,
         M_s=M_s, N_s=N_s,
         order=order, partition="",
         total_time=t_total, t_fill=t_fill, t_steady=t_steady,
-        n_steps=total_steps,
+        n_steps=plan.n_steps,
         dram_traffic=a_dram + b_hbf_card + c_dram,
         l2_hit_rate=l2_hit,
         bottleneck=bottleneck,
@@ -451,7 +445,6 @@ def search_tiling(hw: HwInfo, M: int, N: int, K: int,
                                 candidates=[cfg], implied_eff=1.0)
 
     # ===== 三级 × 循环顺序搜索 =====
-    M_pc_max = math.ceil(M / 1)          # 空间切分后每核最大 M（用 M_s=1 上界）
     l1_tiles = _gen_l1_tiles(M, N, K, arr_m, arr_n, arr_k, l1_cap, Wa, Wb)
     spatial_opts = _gen_spatial(n_cores)
     results: list[TileConfig] = []

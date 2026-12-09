@@ -85,6 +85,7 @@ class OperandPlan:
     c_out_mult      : C 写出倍数（K-inner = 1，其余 = R）
     b_l1_ws         : B 的 L1 工作集（字节）—— tile / 条带 / 整块
     b_fits_l1 / strip_retention : 容量旗标（报告与模拟器共用）
+    n_steps         : 每核 tile-GEMM 步数 = mb·nb·kk·mB·nB（报告用）
     """
     order: str
     a_mult: int
@@ -94,6 +95,7 @@ class OperandPlan:
     b_l1_ws: int
     b_fits_l1: bool = False
     strip_retention: bool = False
+    n_steps: int = 0
 
 
 def operand_plan(order, M_pc, N_pc, K, M_t, N_t, K_t, M_b, N_b,
@@ -176,7 +178,8 @@ def operand_plan(order, M_pc, N_pc, K, M_t, N_t, K_t, M_b, N_b,
         b_l1_ws, strip = b_tile_b, False
 
     return OperandPlan(order, a_mult, b_mult, c_in_mult, c_out_mult,
-                       int(b_l1_ws), b_fits, strip)
+                       int(b_l1_ws), b_fits, strip,
+                       n_steps=mb * nb * kk * mB * nB)
 
 
 def b_l2_reads(M_pc, N_pc, M_b, N_b, b_l2_retention=False) -> int:
