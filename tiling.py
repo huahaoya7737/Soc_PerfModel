@@ -26,7 +26,13 @@
   l3 块级  ：m_B (M_pc/M_b), n_B (N_pc/N_b)——顺序固定 m 外 n 内
   l2 tile 级：按 order 排列的 (m_b, n_b, k)——搜索维度
   l1/MAC   ：(M_t, N_t, K_t)——一步 = 一个 tile GEMM
-  K_b 钉死为 K（L2 级 K 分块对 HBF 流量无损，已证明抵消）
+  K_b 钉死为 K——不是简化，是被证明的最优：
+    · k_B 放 l3 块级：条带随 k_B 交换逐出 → HBF reads 不变（= M_pc/M_b），
+      但 C 窗口每 k_B 重访 → c 往返 ×(K/K_b) 纯增 → 严格更差
+    · k_B 放 l2 内侧：条带随 (m_b,n_b) 循环 → HBF 每 m_b 重取 → 更差
+    · reads=1 的条件始终是"整卡 B ≤ L2 驻留容量"（double buffer 语义 =
+      b_card ≤ l2/2），与 K_b 无关
+    K_b < K 仅在 K·N_t·Wb > l2/2（条带放不下）时是兜底——当前形状域不出现
 
 代价模型（逐级独立，稳态取 max——流水线模型）：
   Level 1  计算     ：t = 2·M_pc·N_pc·K / peak
@@ -70,7 +76,7 @@ class TileConfig:
     # L2 block（中间层，L2 条带的覆盖范围）
     M_b: int
     N_b: int
-    K_b: int = 0     # 钉死 = K（L2 级 K 分块对流量无损）
+    K_b: int = 0     # 钉死 = K（K_b<K 被严格支配——见模块 docstring）
     # L2 spatial（空间分配到 16 核）
     M_s: int = 1
     N_s: int = 1
@@ -160,7 +166,7 @@ def _gen_l2_blocks(M_pc: int, N_pc: int, K: int,
     """生成合法的 (M_b, N_b) 候选
 
     约束：block 是 L1 tile 的整数倍；B 条带 K×N_b×Wb ≤ L2容量/2（double buffer）
-    （K_b 钉死 = K——L2 级 K 分块对 HBF 流量无损，见模块 docstring）
+    （K_b 钉死 = K——K_b<K 被严格支配，推导见模块 docstring）
     """
     if l2_capacity <= 0:
         return [(M_pc, N_pc)]
