@@ -36,7 +36,7 @@ except ImportError:
 STAGE_TIMING_SERIAL = False   # False = roofline 口径：t_op = max(t_comp, t_mem)
                               # （计算与搬运流水重叠，分段取慢者）
                               # True = 串行口径：搬完再算（t_comp + t_mem）
-STAGE_IGNORE_L2 = False       # v2：L2 启用——tile 调度层（block 缓存 + 带宽分配）
+STAGE_IGNORE_L2 = True        # 不考虑 L2（roofline 简化版：HBF/LPDDR 直达 L1）
 # LPDDR cache 参数（用户规定）
 LPDDR_CACHE_HIT_RATE = 0.8     # 80% 命中率
 LPDDR_CACHE_HIT_LATENCY = 30e-9  # 命中延迟 30ns（on-die cache）
@@ -108,6 +108,8 @@ class HwInfo:
     # 算力（峰值）
     tensor_peak: dict[str, float] = field(default_factory=dict)   # 精度 → flop/s
     tensor_eff: dict[str, float] = field(default_factory=dict)    # 算子类别 → 效率
+    gemm_min_k: int = 512                    # 大 GEMM 的 K 下限
+    gemm_min_waves: float = 3.0              # 大 GEMM 的 wave 下限
     vector_peak: dict[str, float] = field(default_factory=dict)
     vector_eff: dict[str, float] = field(default_factory=dict)
     # GEMM wave 量化参数

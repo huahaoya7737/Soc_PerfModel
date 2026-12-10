@@ -65,36 +65,59 @@ def eval_op(op, hw: HwInfo, mat_flops: float, vec_flops: float,
     is_comm = op.name in ("allreduce", "allreduce_attn", "all2all", "all_gather", "reduce_scatter")
     if is_comm:
         from hw_model import link_level
-        # N = 通信组大小（由算子类型决定）：
-        #   allreduce_attn: tp 组（attention TP 部分和来自 tp 张卡）
-        #   allreduce:      ep 组（MoE EP 部分和来自 ep 张卡）
-        #   all2all:        ep 组
         if op.name == "allreduce_attn":
             N = comm_group if comm_group else hw.device_count      # tp 组
         elif op.name in ("allreduce", "all2all"):
             N = comm_group_ep if comm_group_ep else comm_group or hw.device_count  # ep 组
         else:
             N = comm_group if comm_group else hw.device_count
+
+        # ---- allreduce：两阶段分开（reduce-scatter 含归约 / all-gather 不含）----
+        # 单卡串行流程：LPDDR 读出 → link → L1 读入 → [归约] → LPDDR 写回
+        if op.name in ("allreduce", "allreduce_attn"):
+            D = op.bytes_total                    # 单卡待归约张量字节数 = M·d·W
+            b = D / N                             # 每步块字节数（ring 分 N 块）
+            lpddr = hw.activations_level
+            l1 = hw.l1
+            lat_lpddr = lpddr.latency if lpddr else 0.0
+            bw_lpddr = lpddr.bandwidth if lpddr else 0.0
+            lat_l1 = l1.latency if l1 else 0.0
+            bw_l1 = l1.bandwidth if l1 else 0.0
+            vec_eff = hw.vector_eff.get("default", 1.0) if hw.vector_eff else 1.0
+
+            t_lpddr_step = lat_lpddr + b / bw_lpddr if bw_lpddr > 0 else 0.0
+            t_link_step = hw.link_latency + b / (hw.link_bw_per_dir * hw.link_count) \
+                if hw.link_bw_per_dir * hw.link_count > 0 else 0.0
+            t_l1_step = lat_l1 + b / bw_l1 if bw_l1 > 0 else 0.0
+            t_reduce_step = (b / word_bytes) / (vec_flops * vec_eff) \
+                if vec_flops * vec_eff > 0 else 0.0
+
+            t_rs = 2 * t_lpddr_step + t_link_step + t_l1_step + t_reduce_step
+            t_ag = 2 * t_lpddr_step + t_link_step + t_l1_step
+            t = (N - 1) * (t_rs + t_ag)
+
+            t_reduce_total = t_reduce_step * (N - 1)
+            t_mem = t - t_reduce_total
+            return _row(op, t_compute=t_reduce_total, t_memory=t_mem, bound="comm",
+                        resident="LPDDR↔链路", time_s=t, bw=0.0, eff=1.0,
+                        channel="vector", path=[("LINK", 0, D, t)])
+
+        # ---- 其他通信算子（all2all/all_gather/reduce_scatter）----
         link = link_level(hw, N)
-        # path：LINK 搬运 + LPDDR 中转（读出/写回）
         path = []
         if link and link.bandwidth > 0:
             path.append(("LINK", link.bandwidth, op.bytes_total,
                          link.latency + op.bytes_total / link.bandwidth))
-        # LPDDR 中转：读出（发到链路）+ 写回（收到结果）= 2× bytes
         l3 = hw.activations_level or hw.dram
         if l3 and l3.bandwidth > 0:
             path.append((l3.name, l3.bandwidth, op.bytes_total * 2,
                          l3.latency + op.bytes_total * 2 / l3.bandwidth))
-        # 归约计算（flops > 0 时走 vector）
         t_compute = 0.0
         if op.flops > 0:
             vec_peak = vec_flops * hw.vector_eff.get("default", 1.0) if hw.vector_eff else vec_flops
             t_compute = op.flops / vec_peak if vec_peak > 0 else 0.0
-        # roofline：max(计算, 各搬运道)
         t_mem = max((t for _, _, _, t in path), default=0.0)
         t = (t_compute + t_mem) if STAGE_TIMING_SERIAL else max(t_compute, t_mem)
-        # bound 判定
         if t_compute > t_mem:
             bound = "compute"
         elif path and t_mem > 0:
@@ -107,44 +130,52 @@ def eval_op(op, hw: HwInfo, mat_flops: float, vec_flops: float,
                     channel="vector" if op.flops > 0 else "—",
                     path=path)
 
-    # ---- v2 统一流水线：DRAM → L2 → L1 → 计算单元 ----
-    # 所有算子走同一管线（GEMM 用 search_tiling，vector 用 vector_tile）
-    # 管线给出总时间（含 DRAM→L2 和 L2→L1），不再 max(t_compute, t_memory)
+    # ---- 不含 tile 的 roofline 口径（roofline_model.md）----
+    # GEMM：不拆 tile，按 gemm 大小查 eff 表；GEMV（M<阵列M维）走 vector
+    # 不考虑 L2：B 从 HBF 直达 L1，A/C 从 LPDDR 直达 L1
     if op.gemm and op.flops > 0:
-        from tiling import TileCache
-        if tile_cache is None:
-            tile_cache = TileCache()
-        M_g, N_g, K_g = op.gemm
-        # 实际权重 word bytes（由 weight_storage 按组件精度赋值）
-        # FP8 组件 → 1.0（GEMM 投影/专家）；BF16 组件 → 2.0（norm/router/indexer 等）
+        M_g, N_g, K_g = (int(x) for x in op.gemm)
+        arr_m, arr_n, arr_k = hw.tensor_size
+        n_cores = hw.npu_core_count
         actual_wb = getattr(op, 'weight_w_bytes', word_bytes) or word_bytes
-        tile_result = tile_cache.get_or_search(hw, int(M_g), int(N_g), int(K_g),
-                                               word_bytes, actual_wb)
-        if tile_result and tile_result.best:
-            gemm_flops = 2.0 * M_g * N_g * K_g
-            scale = op.flops / gemm_flops if gemm_flops > 0 else 1.0
-            t_pipeline = tile_result.best.total_time * scale
-            # M < 阵列 M 维 → GEMV → 走 vector 通道
-            arr_m = hw.tensor_size[0] if hw.tensor_size else 16
-            channel = "vector" if M_g < arr_m else "tensor"
-            eff = tile_result.implied_eff
-            bn = tile_result.best.bottleneck
-            # 分解：纯计算 vs 搬运（供三部分报告——不再全标"计算"）
-            tc = tile_result.best.t_compute_actual * scale
-            tm = tile_result.best.t_memory_actual * scale
-            bound = "compute" if bn == "compute" else "memory"
-            dp = _derive_data_path(op, tile_result.best)
-            # 实际 DRAM 流量（tile 管线的输出——考虑 L2 命中/复用）
-            dram_tr = getattr(tile_result.best, 'dram_traffic', 0) * scale
-            return _row(op, t_compute=tc, t_memory=tm, bound=bound,
-                        resident=f"L1[{tile_result.best.M_t},{tile_result.best.N_t},{tile_result.best.K_t}] L2[{tile_result.best.M_b},{tile_result.best.N_b}] sp[{tile_result.best.M_s}x{tile_result.best.N_s}] {getattr(tile_result.best, 'order', '')} {bn}",
-                        time_s=t_pipeline, bw=0.0, eff=eff, channel=channel,
-                        data_path=dp, dram_traffic=dram_tr)
+
+        # ---- 计算时间 ----
+        if M_g < arr_m:
+            # GEMV（decode M=1）：走 vector 单元
+            vec_peak = hw.vector_peak_per_core.get("bf16", 0.0) * n_cores
+            vec_eff = hw.vector_eff.get("default", 1.0) if hw.vector_eff else 1.0
+            t_compute = op.flops / (vec_peak * vec_eff) if vec_peak > 0 else 0.0
+            eff = vec_eff
+            channel = "vector"
         else:
+            # 大/小 GEMM 判定：waves = ceil(M/arr_m)·ceil(N/arr_n)/n_cores
+            import math as _m
+            waves = _m.ceil(M_g / arr_m) * _m.ceil(N_g / arr_n) / n_cores
+            is_large = (waves >= hw.gemm_min_waves) or (K_g >= hw.gemm_min_k)
+            eff = hw.tensor_eff.get("large_gemm" if is_large else "small_gemm", 0.6)
+            peak = hw.tensor_peak.get("bf16", 0.0)   # 聚合（每核×核数）
+            t_compute = op.flops / (peak * eff) if peak > 0 else 0.0
             channel = "tensor"
-            flops_capacity = mat_flops
-            eff = 1.0
-            t_compute = op.flops / flops_capacity if op.flops and flops_capacity else 0.0
+
+        # ---- 访存时间（B 从 HBF 直达 L1；A/C 从 LPDDR 直达 L1）----
+        hbf = hw.weights_level
+        lpddr = hw.activations_level
+        B_read = K_g * N_g * actual_wb           # 权重
+        A_read = M_g * K_g * word_bytes          # 激活
+        C_write = M_g * N_g * word_bytes         # 输出写回
+        t_hbf = (hbf.latency + B_read / hbf.bandwidth) if hbf and hbf.bandwidth > 0 else 0.0
+        t_lpddr = (lpddr.latency + (A_read + C_write) / lpddr.bandwidth) if lpddr and lpddr.bandwidth > 0 else 0.0
+        t_memory = max(t_hbf, t_lpddr)
+
+        t = max(t_compute, t_memory)             # roofline
+        bound = "compute" if t_compute >= t_memory else "memory"
+        tc = min(t, t_compute)
+        tm = max(0.0, t - t_compute)
+        dram_tr = B_read + A_read + C_write
+        return _row(op, t_compute=tc, t_memory=tm, bound=bound,
+                    resident=f"eff={eff:.2f} {'大GEMM' if channel=='tensor' and eff==hw.tensor_eff.get('large_gemm') else ''}",
+                    time_s=t, bw=0.0, eff=eff, channel=channel,
+                    data_path="HBF→L1 + LPDDR→L1（不过L2）", dram_traffic=dram_tr)
     else:
         channel = "vector" if op.name in _VECTOR_OPS else "tensor"
         if channel == "vector":
@@ -248,7 +279,7 @@ def analyze(model_path, hw_path, cfg_path) -> dict:
                         if o.phase == "prefill" and "expert" in o.name)
     # 切分策略：按 runtime 的 tp/dp/ep 把算子切成单卡视角（策略独立于算子公式）
     ops = shard_all(ops, run, spec.params)
-    _tc = _ensure_tile_cache(hw)
+    _tc = None  # 不含 tile：不建 tile cache
     rows = [eval_op(op, hw, ps["matrix_flops"], ps["vector_flops"],
                    word_bytes=W, comm_group=run.tp,
                    comm_group_ep=max(run.ep, 1), tile_cache=_tc) for op in ops]
@@ -287,9 +318,6 @@ def analyze(model_path, hw_path, cfg_path) -> dict:
     ttft = sum(r["time_s"] for r in rows if r["phase"] == "prefill")
     tpot = sum(r["time_s"] for r in rows if r["phase"] == "decode")
 
-    # 保存 tile 搜索结果（v2 产物）
-    if _tc is not None and _tc._mem:
-        _tc.save()  # 默认路径：artifacts/tile/tile_search.json
 
     return {
         "model": spec, "run": run, "hw": hw, "summary": summary,

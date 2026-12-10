@@ -20,7 +20,14 @@ device:
       bf16: 4e+12
       fp8_e4m3: 8e+12
       int8: 8e+12
-    # v2：无 eff 表和 GEMM 阈值——效率从 tile 管线涌现
+    eff:                           # 效率因子（达成率，0–1）
+      large_gemm: 0.75
+      small_gemm: 0.25
+      attention: 0.55
+      default: 0.6
+    gemm_threshold:                # 大/小 GEMM 界定
+      min_k: 512                   # 累加长度下限（数据复用）
+      min_waves: 3                 # 波次下限（wave = ceil(M/16)×ceil(N/16)÷核数）
 
   # --- 向量单元（每核）---
   vector:
