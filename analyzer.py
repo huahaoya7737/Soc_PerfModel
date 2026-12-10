@@ -170,7 +170,7 @@ def eval_op(op, hw: HwInfo, mat_flops: float, vec_flops: float,
         t = max(t_compute, t_memory)             # roofline
         bound = "compute" if t_compute >= t_memory else "memory"
         tc = min(t, t_compute)
-        tm = max(0.0, t - t_compute)
+        tm = min(t, t_memory)                      # 真实访存时间（非残差）
         dram_tr = B_read + A_read + C_write
         return _row(op, t_compute=tc, t_memory=tm, bound=bound,
                     resident=f"eff={eff:.2f} {'大GEMM' if channel=='tensor' and eff==hw.tensor_eff.get('large_gemm') else ''}",
@@ -427,10 +427,8 @@ def print_report(res: dict) -> str:
         #   comm 行 → 通信；compute 赢 → 计算；memory 赢 → 访存
         #   三部分互斥且穷尽 → 总和 = Σ t_op = TTFT/TPOT
         t_comm = sum(r["time_s"] for r in rs if r["bound"] == "comm")
-        t_comp = sum(r["time_s"] for r in rs
-                     if r["bound"] != "comm" and r["t_compute_s"] >= r["t_memory_s"])
-        t_mem = sum(r["time_s"] for r in rs
-                    if r["bound"] != "comm" and r["t_compute_s"] < r["t_memory_s"])
+        t_comp = sum(r["time_s"] for r in rs if r["bound"] == "compute")
+        t_mem = sum(r["time_s"] for r in rs if r["bound"] == "memory")
         ap(f"### {label} 三部分开销")
         ap("")
         ap("| 部分 | 耗时 | 占比 | 含义 |")
