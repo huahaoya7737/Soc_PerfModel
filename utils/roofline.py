@@ -59,7 +59,14 @@ def nice_bound(v: float, up: bool) -> float:
 
 
 def draw(res: dict, path: str | Path, phase: str = "prefill") -> Path:
-    """画多介质 roofline → 保存到 path"""
+    """画 roofline → 保存到 path
+
+    no-tile 口径（roofline_model.md）：
+      斜线 = HBF / LPDDR 带宽线 + Tensor/Vector 峰值水平线
+      x = FLOPs ÷ 绑定介质自己的流量（B→HBF、A+C→LPDDR、compute→总流量）
+      y = FLOPs ÷ t_op
+      点落在自己的约束线上（脱线 = bug）
+    """
     path = Path(path)
     hw, run = res["hw"], res["run"]
     rows = [r for r in res["rows"] if r["phase"] == phase
@@ -67,133 +74,132 @@ def draw(res: dict, path: str | Path, phase: str = "prefill") -> Path:
     if not rows:
         raise ValueError(f"{phase} 阶段没有可绘制的算子")
 
+    hbf = hw.weights_level
+    lpddr = hw.activations_level
+    bw_hbf = hbf.bandwidth if hbf else 0
+    bw_lpddr = lpddr.bandwidth if lpddr else 0
+
     from hw_model import PRECISION_TABLE
     peak_key = PRECISION_TABLE[run.precision]["peak_key"]
-    tensor_peak = hw.tensor_peak.get(peak_key, hw.matrix_flops)
+    tensor_peak = hw.tensor_peak.get(peak_key, 0)
+    vec_peak = hw.vector_peak.get(peak_key, 0)
 
-    # ---- x 轴（AI 分母）= 实际 DRAM 流量（v2：从 tile/GEMV 结果读）----
-    # 不再用总 bytes——tile 管线有自己的 dram_traffic（考虑 L2 命中/复用）
-    bind = []          # [(level_name, traffic)]
+    # ---- 每行算绑定介质 + 该介质的流量（x 分母） ----
+    pts = []
     for r in rows:
-        dram_traffic = r.get("dram_traffic") or r.get("bytes", 0)
-        level = r.get("resident", "")
-        bind.append((level, dram_traffic))
+        fl, t = r["flops"], r["time_s"]
+        y = fl / t
+        if r["bound"] == "comm":
+            level, traffic = "comm", None
+        elif r["bound"] == "compute":
+            level, traffic = "compute", r.get("dram_traffic") or r.get("bytes", 0)
+        else:
+            # memory 行：判断 HBF 还是 LPDDR——用 gemm 形状推
+            # （eff 大 GEMM 的 x 分母规则：B 走 HBF，A+C 走 LPDDR——
+            #   谁是瓶颈（t_hbf vs t_lpddr）在 eval_op 已比较过，这里重算）
+            g = r.get("gemm")
+            if g:
+                M, N, K = (int(x) for x in g)
+                wb = r.get("weight_w_bytes", 2.0) or 2.0
+                B = K * N * wb
+                AC = M * K * 2.0 + M * N * 2.0
+                t_hbf = B / bw_hbf if bw_hbf else 0
+                t_lpddr = AC / bw_lpddr if bw_lpddr else 0
+                if t_hbf >= t_lpddr:
+                    level, traffic = "hbf", B
+                else:
+                    level, traffic = "lpddr", AC
+            else:
+                # vector 算子（norm 等）——流量走 LPDDR
+                level, traffic = "lpddr", r.get("bytes", 0)
+        pts.append((r, level, traffic, fl / traffic if traffic and traffic > 0 else fl / 1e-9, y))
 
-    xs = [r["flops"] / tr if tr > 0 else 1.0 for r, (_n, tr) in zip(rows, bind)]
-    ys = [r["flops"] / r["time_s"] for r in rows]
+    xs = [p[3] for p in pts]
+    ys = [p[4] for p in pts]
 
     fig, ax = plt.subplots(figsize=(11.5, 7.4))
-    ax.set_xscale("log")
-    ax.set_yscale("log")
+    ax.set_xscale("log"); ax.set_yscale("log")
 
     x_lo = nice_bound(min(xs) * 0.5, up=False)
-    x_hi = nice_bound(max(xs) * 2.0, up=True)
-    y_lo = nice_bound(min(ys) * 0.6, up=False)
-    y_hi = nice_bound(max(max(ys) * 1.25, tensor_peak * 1.02), up=True)
+    x_hi = nice_bound(max(xs) * 2.5, up=True)
+    y_lo = nice_bound(min(ys) * 0.5, up=False)
+    y_hi = nice_bound(max(max(ys) * 1.3, tensor_peak * 1.02), up=True)
 
-    # ---- 带宽斜线：从计算的实际 path 输出推导（计算用了什么就画什么）----
-    # 线色 = 该级的点色（LEVEL_COLOR）——线和点同色，视觉一一对应
-    actual_levels: dict[str, float] = {}
-    for r in rows:
-        for n, bw, _lt, _t in r.get("path", []):
-            if bw > 0:
-                actual_levels[n] = bw          # 计算实际经过的级
-    by_bw: dict[float, list[str]] = {}
-    for n, bw in actual_levels.items():
-        by_bw.setdefault(bw, []).append(n)
-    for i, (bw, names) in enumerate(sorted(by_bw.items(), reverse=True)):
-        # 线色：取该级在 LEVEL_COLOR 中的颜色（与点色一致）
-        color = LEVEL_COLOR.get(names[0], LINE_STYLES[i % len(LINE_STYLES)][1])
-        ls = "--"
-        bw_label = f"{bw / 1e12:g} TB/s" if bw >= 1e12 else f"{bw / 1e9:g} GB/s"
+    # ---- 斜线：HBF（琥珀）/ LPDDR（青）----
+    for bw, color, label in [(bw_hbf, "#f59e0b", f"HBF {bw_hbf/1e9:.0f} GB/s"),
+                              (bw_lpddr, "#06b6d4", f"LPDDR {bw_lpddr/1e9:.0f} GB/s")]:
+        if bw <= 0:
+            continue
         x_end = min(x_hi, y_hi / bw)
         ax.plot([x_lo, x_end], [bw * x_lo, min(y_hi, bw * x_end)],
-                color=color, linestyle=ls, linewidth=1.6,
-                label=f"{'/'.join(LEVEL_LABEL.get(n, n) for n in names)}  {bw_label}")
+                color=color, linestyle="--", linewidth=1.8, label=label)
 
-    # ---- 计算屋顶（tensor 峰值 + vector 峰值——v2 无 eff 档）----
+    # ---- 计算屋顶 ----
     ax.axhline(tensor_peak, color="#0f172a", linewidth=2.0,
-               label=f"Tensor 峰值 {tensor_peak / 1e12:,.0f} TFLOPS")
-    # vector 峰值
-    vector_peak = hw.vector_peak.get(peak_key, 0)
-    if vector_peak > 0:
-        ax.axhline(vector_peak, color="#db2777", linewidth=1.6, linestyle="-",
-                   label=f"Vector 峰值 {vector_peak / 1e12:.1f} TFLOPS")
-        ax.axhline(vector_peak * hw.vector_eff.get("default", 1.0), color="#db2777", linewidth=0.8,
-                   linestyle=":", alpha=0.7,
-                   label=f"Vector×0.5 {vector_peak * 0.5 / 1e12:.1f}T")
+               label=f"Tensor 峰值 {tensor_peak/1e12:.0f} TFLOPS")
+    if vec_peak > 0:
+        ax.axhline(vec_peak, color="#db2777", linewidth=1.4, linestyle="-",
+                   label=f"Vector 峰值 {vec_peak/1e12:.1f} TFLOPS")
 
-    # ---- 散点：按绑定介质分色（计算受限 = 红）----
-    for r, (bn, _tr), x, y in zip(rows, bind, xs, ys):
-        c = COMP_COLOR if r["bound"] == "compute" else LEVEL_COLOR.get(bn, "#64748b")
-        ax.scatter(x, y, s=40, color=c, alpha=0.8, edgecolor="white",
+    # ---- 散点 ----
+    C = {"compute": "#dc2626", "hbf": "#f59e0b", "lpddr": "#06b6d4", "comm": "#8b5cf6"}
+    for r, level, tr, x, y in pts:
+        c = C.get(level, "#64748b")
+        ax.scatter(x, y, s=42, color=c, alpha=0.85, edgecolor="white",
                    linewidth=0.6, zorder=5)
 
-    # ---- 斜线图例（右下）----
-    leg1 = ax.legend(loc="lower right", fontsize=7.6, framealpha=0.92)
-    ax.add_artist(leg1)
-
-    # ---- 绑定介质图例（左上）----
-    used: dict[str, str] = {}
-    for r, (bn, _tr) in zip(rows, bind):
-        if r["bound"] == "compute":
-            used["计算屋顶（算力受限）"] = COMP_COLOR
-        elif bn:
-            label = LEVEL_LABEL.get(bn, bn)
-            color = LEVEL_COLOR.get(bn, "#64748b")
-            used[label] = color
-        else:
-            # 空绑定（path 为空但有 flops）——兜底标注
-            used["其他/无绑定"] = "#64748b"
-    handles = [Line2D([0], [0], marker="o", color="none", markerfacecolor=c,
-                      markersize=6, label=l) for l, c in used.items()]
-    ax.legend(handles=handles, loc="upper left", fontsize=7.4,
-              framealpha=0.92, title="绑定介质", title_fontsize=7.6)
-
-    # ---- 标注耗时前列的算子 ----
+    # ---- 标注前 6 耗时算子 ----
+    import collections
+    agg = collections.defaultdict(lambda: {"t": 0.0, "x": 0, "y": 0, "level": "compute"})
     total_t = sum(r["time_s"] for r in rows) or 1.0
-    agg: dict[str, dict] = {}
-    for r, (bn, _tr), x, y in zip(rows, bind, xs, ys):
-        e = agg.setdefault(r["op"], {"t": 0.0, "x": x, "y": y})
+    for r, level, tr, x, y in pts:
+        e = agg[r["op"]]
         e["t"] += r["time_s"]
-        if r["time_s"] > 0 and not e.get("row"):
-            e.update(row=r, x=x, y=y)
-        if r["time_s"] > e.get("row", r)["time_s"]:
-            e.update(row=r, x=x, y=y)
+        if not e["x"]:
+            e.update(x=x, y=y, level=level)
     top = sorted(agg.items(), key=lambda kv: -kv[1]["t"])[:6]
     y_top, y_bot = max(ys), min(ys)
     span = math.log10(y_top / y_bot) if y_top > y_bot else 1.0
-    n = len(top)
     for k, (name, e) in enumerate(top):
         share = e["t"] / total_t * 100
-        frac = 0.86 - k * (0.62 / max(n - 1, 1))
+        frac = 0.88 - k * (0.66 / max(len(top) - 1, 1))
         ly = y_bot * (10 ** (span * frac))
-        lx = x_lo * (x_hi / x_lo) ** 0.32
-        ax.annotate(f"{name} {share:.0f}%", xy=(e["x"], e["y"]),
-                    xytext=(lx, ly), textcoords="data",
-                    fontsize=7.2, color="#0f172a", ha="left", va="center",
+        ax.annotate(f"{name} {share:.0f}%",
+                    xy=(e["x"], e["y"]), xytext=(x_lo * (x_hi/x_lo)**0.35, ly),
+                    textcoords="data", fontsize=7.2, color="#0f172a",
+                    ha="left", va="center",
                     bbox=dict(boxstyle="round,pad=0.24", fc="white", ec="#cbd5e1",
                               lw=0.6, alpha=0.95),
-                    arrowprops=dict(arrowstyle="-", color="#94a3b8", lw=0.6,
-                                    shrinkA=2, shrinkB=3))
+                    arrowprops=dict(arrowstyle="-", color="#94a3b8", lw=0.6))
 
-    ax.set_xlim(x_lo, x_hi)
-    ax.set_ylim(y_lo, y_hi)
-    ax.set_xlabel("算术强度  FLOPs / Byte（相对绑定介质自己的流量）", fontsize=10)
+    # ---- 图例 ----
+    leg1 = ax.legend(loc="lower right", fontsize=8, framealpha=0.92)
+    ax.add_artist(leg1)
+
+    used = {}
+    for r, level, tr, x, y in pts:
+        lbl = {"compute": "计算受限（Tensor/Vector 峰）", "hbf": "HBF 受限",
+               "lpddr": "LPDDR 受限", "comm": "通信"}[level]
+        used[lbl] = C[level]
+    handles = [Line2D([0], [0], marker="o", color="none", markerfacecolor=c,
+                      markersize=6, label=l) for l, c in used.items()]
+    ax.legend(handles=handles, loc="upper left", fontsize=7.6,
+              framealpha=0.92, title="瓶颈归属")
+
+    ax.set_xlim(x_lo, x_hi); ax.set_ylim(y_lo, y_hi)
+    ax.set_xlabel("算术强度  FLOPs / Byte（x 分母 = 绑定介质自己的流量）", fontsize=10)
     ax.set_ylabel("达成算力  FLOPs / s", fontsize=10)
     ax.grid(True, which="both", alpha=0.18, linewidth=0.6)
 
-    n_comp = sum(1 for r in rows if r["bound"] == "compute")
-    ax.set_title(
-        f"{res['model'].name} · 多介质 Roofline（{phase}）\n"
-        f"BS={run.B} S={run.S} · {run.precision} · tp={run.tp} · "
-        f"算力主导 {n_comp} / 访存主导 {len(rows) - n_comp}　"
-        f"（点落在其绑定介质的斜线上）",
-        fontsize=10.5, color="#0f172a", pad=10)
+    n_c = sum(1 for p in pts if p[1] == "compute")
+    ax.set_title(f"{res['model'].name} · Roofline（{phase}）\n"
+                 f"BS={run.B} S={run.S} · {run.precision} · tp={run.tp} · "
+                 f"计算主导 {n_c} / 访存主导 {len(pts)-n_c}",
+                 fontsize=10.5, color="#0f172a", pad=10)
 
     ax.text(0.012, 0.025,
-            "x = FLOPs ÷ 绑定介质流量（GEMM 的 L2/L1 含分块重排流量）\n"
-            "点脱线 = 模型 bug（时间与流量不一致）",
+            "x = FLOPs ÷ 绑定介质流量（B→HBF, A+C→LPDDR, compute→总流量）\n"
+            "点落在其绑定介质的斜线上；脱线 = 模型 bug",
             transform=ax.transAxes, fontsize=7.4, color="#475569",
             bbox=dict(boxstyle="round,pad=0.3", fc="#f8fafc", ec="#e2e8f0", lw=0.6))
 
