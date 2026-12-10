@@ -465,6 +465,9 @@ def op_report(spec: ModelSpec, run: RunCfg, word_bytes: float) -> dict:
     per_layer, globals_ = family_ops(spec.impl)
     params = dict(spec.params)
     params["ep"] = run.ep
+    # 与 compile_ops 同口径：含 MTP 层（num_nextn_predict_layers）
+    n_mtp = spec.params.get("num_nextn_predict_layers", 0) or 0
+    report_layers = spec.L + n_mtp
 
     enabled_pc: dict[str, int] = {}      # 层内算子 → 启用层数
     skipped: set[str] = set()
@@ -473,7 +476,7 @@ def op_report(spec: ModelSpec, run: RunCfg, word_bytes: float) -> dict:
     for name in per_layer:
         so = get_op(name)
         count = 0
-        for layer in range(spec.L):
+        for layer in range(report_layers):
             ctx = OpCtx(B=run.B, S=run.S, So=run.So, W=word_bytes,
                         tp=run.tp, ep=max(run.ep, 1), layer=layer, phase="prefill", p=params)
             if so.is_applicable(ctx):

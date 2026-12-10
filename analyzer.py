@@ -479,14 +479,13 @@ def print_report(res: dict) -> str:
         seen_g.add(r["op"])
         gemm_rows.append(r)
     if gemm_rows:
-        ap("## GEMM tile 配置（v3：循环顺序 + tile 搜索涌现效率，无硬编码 eff）")
+        ap("## GEMM 效率判定（roofline 简化版：不拆 tile，按 gemm 大小查 eff 表）")
         ap("")
-        ap(f"- M ≥ 阵列 M 维({hw.tensor_size[0]}) → tile 搜索"
-           f"（L1 tile × L2 block × 空间分配 × **循环顺序**）")
-        ap(f"- M < 阵列 M 维({hw.tensor_size[0]}) → GEMV 快速路径（vector 单元，不走脉动阵列）")
-        ap("- 循环顺序 = l2 层 tile 循环的排列（mnk=K-inner/C驻留 … knm），"
-           "决定 A/B/C 的驻留对象与部分和往返——乘数经 mapping.py 的"
-           "逐层 delta 全模拟交叉验证")
+        ap(f"- M ≥ 阵列 M 维({hw.tensor_size[0]}) → 大/小 GEMM 判定（eff 表）")
+        ap(f"- M < 阵列 M 维({hw.tensor_size[0]}) → GEMV（vector 单元，不走脉动阵列）")
+        ap(f"- 大 GEMM：waves = ⌈M/16⌉·⌈N/16⌉/核数 ≥ {hw.gemm_min_waves:g} 或 K ≥ {hw.gemm_min_k}（eff={hw.tensor_eff.get('large_gemm', 0.6)}）")
+        ap(f"- 小 GEMM：其余（eff={hw.tensor_eff.get('small_gemm', 0.25)}）")
+        ap("- 不考虑 L2：B 从 HBF 直达 L1，A/C 从 LPDDR 直达 L1")
         ap("")
         # v2：tile 配置表（替代旧的大/小 GEMM wave 判定）
         ap("| op | (M, N, K) | L1 tile | 涌现效率 | 瓶颈 |")
