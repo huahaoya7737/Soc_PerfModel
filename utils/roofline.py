@@ -90,13 +90,12 @@ def draw(res: dict, path: str | Path, phase: str = "prefill") -> Path:
         fl, t = r["flops"], r["time_s"]
         y = fl / t
         if r["bound"] == "comm":
-            level, traffic = "comm", None
-        elif r["bound"] == "compute":
+            # 通信行无 AI 语义（流量走链路不走介质）——x 设 None，不进轴范围
+            pts.append((r, "comm", None, None, y))
+            continue
+        if r["bound"] == "compute":
             level, traffic = "compute", r.get("dram_traffic") or r.get("bytes", 0)
         else:
-            # memory 行：判断 HBF 还是 LPDDR——用 gemm 形状推
-            # （eff 大 GEMM 的 x 分母规则：B 走 HBF，A+C 走 LPDDR——
-            #   谁是瓶颈（t_hbf vs t_lpddr）在 eval_op 已比较过，这里重算）
             g = r.get("gemm")
             if g:
                 M, N, K = (int(x) for x in g)
@@ -110,11 +109,16 @@ def draw(res: dict, path: str | Path, phase: str = "prefill") -> Path:
                 else:
                     level, traffic = "lpddr", AC
             else:
-                # vector 算子（norm 等）——流量走 LPDDR
                 level, traffic = "lpddr", r.get("bytes", 0)
-        pts.append((r, level, traffic, fl / traffic if traffic and traffic > 0 else fl / 1e-9, y))
+        if not traffic or traffic <= 0:
+            # 零流量（softmax 等纯计算）——AI 无定义，x 设 None
+            pts.append((r, "compute" if r["bound"] == "compute" else level,
+                        traffic, None, y))
+            continue
+        pts.append((r, level, traffic, fl / traffic, y))
 
-    xs = [p[3] for p in pts]
+    # 轴范围只用有效 AI 点
+    xs = [p[3] for p in pts if p[3] is not None and p[3] > 0]
     ys = [p[4] for p in pts]
 
     fig, ax = plt.subplots(figsize=(11.5, 7.4))
@@ -144,6 +148,8 @@ def draw(res: dict, path: str | Path, phase: str = "prefill") -> Path:
     # ---- 散点 ----
     C = {"compute": "#dc2626", "hbf": "#f59e0b", "lpddr": "#06b6d4", "comm": "#8b5cf6"}
     for r, level, tr, x, y in pts:
+        if x is None:
+            continue
         c = C.get(level, "#64748b")
         ax.scatter(x, y, s=42, color=c, alpha=0.85, edgecolor="white",
                    linewidth=0.6, zorder=5)
@@ -155,7 +161,7 @@ def draw(res: dict, path: str | Path, phase: str = "prefill") -> Path:
     for r, level, tr, x, y in pts:
         e = agg[r["op"]]
         e["t"] += r["time_s"]
-        if not e["x"]:
+        if not e["x"] and x is not None:
             e.update(x=x, y=y, level=level)
     top = sorted(agg.items(), key=lambda kv: -kv[1]["t"])[:6]
     y_top, y_bot = max(ys), min(ys)
