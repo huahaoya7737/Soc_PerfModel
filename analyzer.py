@@ -94,7 +94,8 @@ def eval_op(op, hw: HwInfo, mat_flops: float, vec_flops: float,
 
             t_rs = 2 * t_lpddr_step + t_link_step + t_l1_step + t_reduce_step
             t_ag = 2 * t_lpddr_step + t_link_step + t_l1_step
-            t = (N - 1) * (t_rs + t_ag)
+            # rs 走 ring（N−1 步），ag 走 fc（树形广播，1 步等效）——roofline_model.md
+            t = (N - 1) * t_rs + t_ag
 
             t_reduce_total = t_reduce_step * (N - 1)
             t_mem = t - t_reduce_total
