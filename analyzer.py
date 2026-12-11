@@ -86,15 +86,19 @@ def eval_op(op, hw: HwInfo, mat_flops: float, vec_flops: float,
             vec_eff = hw.vector_eff.get("default", 1.0) if hw.vector_eff else 1.0
 
             t_lpddr_step = lat_lpddr + b / bw_lpddr if bw_lpddr > 0 else 0.0
-            t_link_step = hw.link_latency + b / (hw.link_bw_per_dir * hw.link_count) \
+            # rs：ring 逐跳——链路带宽全部可用（朝环邻居）
+            t_link_rs = hw.link_latency + b / (hw.link_bw_per_dir * hw.link_count) \
+                if hw.link_bw_per_dir * hw.link_count > 0 else 0.0
+            # ag：广播到 N−1 张卡——链路带宽 ÷(N−1)（每卡一份，摊薄）——roofline_model.md
+            t_link_ag = hw.link_latency + b / (hw.link_bw_per_dir * hw.link_count / max(N - 1, 1)) \
                 if hw.link_bw_per_dir * hw.link_count > 0 else 0.0
             t_l1_step = lat_l1 + b / bw_l1 if bw_l1 > 0 else 0.0
             t_reduce_step = (b / word_bytes) / (vec_flops * vec_eff) \
                 if vec_flops * vec_eff > 0 else 0.0
 
-            t_rs = 2 * t_lpddr_step + t_link_step + t_l1_step + t_reduce_step
-            t_ag = 2 * t_lpddr_step + t_link_step + t_l1_step
-            # rs 走 ring（N−1 步），ag 走 fc（树形广播，1 步等效）——roofline_model.md
+            t_rs = 2 * t_lpddr_step + t_link_rs + t_l1_step + t_reduce_step
+            t_ag = 2 * t_lpddr_step + t_link_ag + t_l1_step
+            # rs 走 ring（N−1 步），ag 走 fc（1 步，但带宽 ÷(N−1)）——roofline_model.md
             t = (N - 1) * t_rs + t_ag
 
             t_reduce_total = t_reduce_step * (N - 1)
